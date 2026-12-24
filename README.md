@@ -18,6 +18,12 @@
 
 ## 安装
 
+### 方式一：AstrBot 插件市场
+
+在 AstrBot WebUI 插件市场搜索 **群聊记录查询**（`astrbot_plugin_group_history_search`）直接安装。
+
+### 方式二：手动从 GitHub 安装
+
 在 AstrBot WebUI 的 **插件管理 → 手动安装插件** 中填入仓库地址：
 
 ```text

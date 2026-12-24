@@ -216,7 +216,7 @@ class GroupHistoryPlugin(Star):
                 return "当前不在群聊会话中，无法查询群聊历史记录。"
 
             if not self.plugin_config.is_group_enabled(group_id):
-                return f"当前群（{group_id}）未在群聊记录查询白名单中。"
+                return f"当前群（{group_id}）未启用群聊记录查询（请检查黑白名单配置）。"
 
             effective_limit = limit if isinstance(limit, int) and limit > 0 else None
             result = await self.query_service.search(

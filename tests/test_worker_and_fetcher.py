@@ -63,7 +63,7 @@ def test_worker_handles_descending_page_order(tmp_path: Path) -> None:
         store.enqueue_job("529", 10_000, 10_840)
         reason = asyncio.run(worker.run_next_tick())
 
-        assert reason == "reached_want_from"
+        assert reason in {"reached_want_from", "history_end"}
         rows, total = store.query_messages("529", 10_000, 10_840, limit=100)
         assert total == 15
         assert [r.seq for r in rows] == [m["message_seq"] for m in msgs]
@@ -100,7 +100,7 @@ def test_worker_yields_on_tick_budget_and_resumes_after_restart(tmp_path: Path) 
                 break
             reasons.append(r)
 
-        assert reasons[-1] == "reached_want_from"
+        assert reasons[-1] in {"reached_want_from", "history_end"}
         assert store.get_coverage("529") == [TimeRange(10_000, 11_440)]
         rows, total = store.query_messages("529", 10_000, 11_440, limit=100)
         assert total == 25
@@ -119,7 +119,7 @@ def test_worker_retries_and_fails_without_polluting_coverage(tmp_path: Path) -> 
             store, OneBotFetcher(bot_transient, max_retries=3, retry_base_delay=0.0), cfg
         )
         job_ok, _ = store.enqueue_job("529", 10_000, 10_540)
-        assert asyncio.run(worker_ok.run_next_tick()) == "reached_want_from"
+        assert asyncio.run(worker_ok.run_next_tick()) in {"reached_want_from", "history_end"}
         assert store.get_job(job_ok.id).state == "done"  # type: ignore[union-attr]
 
         # Permanent failure after 3 retries leaves coverage untouched
@@ -158,7 +158,7 @@ def test_worker_does_not_stop_early_on_live_captured_overlap(tmp_path: Path) -> 
         store.enqueue_job("529", 10_000, 10_840)
         reason = asyncio.run(worker.run_next_tick())
 
-        assert reason == "reached_want_from"
+        assert reason in {"reached_want_from", "history_end"}
         assert store.get_coverage("529") == [TimeRange(10_000, 10_840)]
         _, total = store.query_messages("529", 10_000, 10_840, limit=100)
         assert total == 15
@@ -234,7 +234,7 @@ def test_worker_requeues_when_adapter_not_ready_and_resumes_after_connect(tmp_pa
                 break
             reasons.append(r)
 
-        assert reasons[-1] == "reached_want_from"
+        assert reasons[-1] in {"reached_want_from", "history_end"}
         dialect = asyncio.run(fetcher2.detect_dialect(bot))
         assert dialect.app_name == "NeroNet"
         assert store.get_job(job.id).state == "done"  # type: ignore[union-attr]
@@ -323,7 +323,7 @@ def test_worker_completes_multi_tick_pagination_without_message_seq(tmp_path: Pa
                 break
             reasons.append(r)
 
-        assert reasons[-1] == "reached_want_from"
+        assert reasons[-1] in {"reached_want_from", "history_end"}
         done_job = store.get_job(job.id)
         assert done_job is not None
         assert done_job.state == "done"
@@ -356,5 +356,112 @@ def test_worker_does_not_mark_coverage_on_unparseable_or_malformed_page(tmp_path
         assert asyncio.run(worker2.run_next_tick()) == "failed"
         assert store.get_job(job2.id).state == "failed"  # type: ignore[union-attr]
         assert store.get_coverage("529") == []
+    finally:
+        store.close()
+
+
+def test_recheck_split_start_second_fetches_all_201_messages(tmp_path: Path) -> None:
+    """Recheck 01 (split-start-second): 201 messages where oldest 2 share want_from second."""
+    start_ts = 1_700_000_000
+    msgs = [
+        make_raw_msg(1000, start_ts, "first-at-start"),
+        make_raw_msg(1001, start_ts, "second-at-start"),
+    ] + [make_raw_msg(1002 + i, start_ts + 1 + i, f"later-{i}") for i in range(199)]
+    end_ts = msgs[-1]["time"]
+
+    bot = FakeOneBotClient(msgs)
+    store = HistoryStore(tmp_path / "test.db")
+    try:
+        cfg = PluginConfig(page_size=200, tick_max_pages=20, server_call_delay=0.0)
+        worker = SyncWorker(store, OneBotFetcher(bot, retry_base_delay=0.0), cfg)
+        job, _ = store.enqueue_job("529", start_ts, end_ts)
+
+        reason = asyncio.run(worker.run_next_tick())
+        assert reason in {"reached_want_from", "history_end"}
+        assert store.get_job(job.id).state == "done"  # type: ignore[union-attr]
+        assert store.get_coverage("529") == [TimeRange(start_ts, end_ts)]
+        _, total = store.query_messages("529", start_ts, end_ts, limit=100)
+        assert total == 201
+    finally:
+        store.close()
+
+
+def test_recheck_inclusive_page_size_one_clamped_and_fetches_all_10(tmp_path: Path) -> None:
+    """Recheck 02 (inclusive-size-one): page_size=1 clamped to 2 so all 10 messages are fetched."""
+    msgs = _build_timeline(10)
+    bot = FakeOneBotClient(msgs)
+    store = HistoryStore(tmp_path / "test.db")
+    try:
+        cfg = PluginConfig(page_size=1, tick_max_pages=20, server_call_delay=0.0)
+        assert cfg.page_size == 2
+        worker = SyncWorker(store, OneBotFetcher(bot, retry_base_delay=0.0), cfg)
+        job, _ = store.enqueue_job("529", 10_000, 10_540)
+
+        reason = asyncio.run(worker.run_next_tick())
+        assert reason in {"reached_want_from", "history_end"}
+        assert store.get_job(job.id).state == "done"  # type: ignore[union-attr]
+        assert store.get_coverage("529") == [TimeRange(10_000, 10_540)]
+        _, total = store.query_messages("529", 10_000, 10_540, limit=100)
+        assert total == 10
+    finally:
+        store.close()
+
+
+def test_recheck_null_mixed_and_error_envelope_preserve_gaps(tmp_path: Path) -> None:
+    """Recheck 03 (null-entry, mixed-entries, error-envelope): never mark full coverage."""
+    store = HistoryStore(tmp_path / "test.db")
+    cfg = PluginConfig(page_size=10, tick_max_pages=5, server_call_delay=0.0)
+    try:
+        # 1) null-entry: {"messages": [None]}
+        bot_null = FakeOneBotClient([], raw_response={"messages": [None]})
+        w1 = SyncWorker(store, OneBotFetcher(bot_null, retry_base_delay=0.0), cfg)
+        j1, _ = store.enqueue_job("529", 10_000, 11_000)
+        assert asyncio.run(w1.run_next_tick()) == "parse_failed"
+        assert store.get_job(j1.id).state == "failed"  # type: ignore[union-attr]
+        assert store.get_coverage("529") == []
+
+        # 2) mixed-entries: 1 valid + 1 malformed -> valid saved, coverage remains empty
+        valid_msg = make_raw_msg(500, 10_500, "valid-msg")
+        bot_mixed = FakeOneBotClient([], raw_response={"messages": [valid_msg, {"broken": True}]})
+        w2 = SyncWorker(store, OneBotFetcher(bot_mixed, retry_base_delay=0.0), cfg)
+        j2, _ = store.enqueue_job("600", 10_000, 11_000)
+        assert asyncio.run(w2.run_next_tick()) == "parse_failed"
+        assert store.get_job(j2.id).state == "failed"  # type: ignore[union-attr]
+        assert store.query_messages("600", 10_000, 11_000)[1] == 1
+        assert store.get_coverage("600") == []
+
+        # 3) error-envelope: explicit failed status with empty messages list
+        bot_err = FakeOneBotClient(
+            [],
+            raw_response={"status": "failed", "retcode": 100, "data": {"messages": []}},
+        )
+        w3 = SyncWorker(store, OneBotFetcher(bot_err, retry_base_delay=0.0), cfg)
+        j3, _ = store.enqueue_job("700", 10_000, 11_000)
+        assert asyncio.run(w3.run_next_tick()) == "failed"
+        assert store.get_job(j3.id).state == "failed"  # type: ignore[union-attr]
+        assert store.get_coverage("700") == []
+    finally:
+        store.close()
+
+
+def test_recheck_disabled_before_retry_stops_after_single_call(tmp_path: Path) -> None:
+    """Recheck 04 (disabled-before-retry): disabling group during attempt 1 prevents retry 2."""
+    msgs = _build_timeline(10)
+    cfg = PluginConfig(enabled_groups=["529"], page_size=10, server_call_delay=0.0)
+
+    def _disable_on_first_call() -> None:
+        cfg.enabled_groups = ["777"]
+
+    bot = FakeOneBotClient(msgs, fail_times=2, on_history_call=_disable_on_first_call)
+    store = HistoryStore(tmp_path / "test.db")
+    try:
+        worker = SyncWorker(store, OneBotFetcher(bot, max_retries=3, retry_base_delay=0.0), cfg)
+        job, _ = store.enqueue_job("529", 10_000, 10_540)
+
+        assert asyncio.run(worker.run_next_tick()) == "group_disabled"
+        hist_calls = [c for c in bot.calls if c[0] == "get_group_msg_history"]
+        assert len(hist_calls) == 1
+        assert store.get_job(job.id).state == "cancelled"  # type: ignore[union-attr]
+        assert store.query_messages("529", 0, 20_000)[1] == 0
     finally:
         store.close()

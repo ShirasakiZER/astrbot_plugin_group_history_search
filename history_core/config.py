@@ -50,6 +50,7 @@ def _as_group_list(value: Any) -> list[str]:
 class PluginConfig:
     """Runtime plugin configuration parsed from AstrBotConfig."""
 
+    group_filter_mode: str = "whitelist"
     enabled_groups: list[str] = field(default_factory=list)
     page_size: int = 200
     tick_max_pages: int = 20
@@ -65,6 +66,12 @@ class PluginConfig:
     timezone: str = "Asia/Shanghai"
     max_concurrent_groups: int = 2
 
+    def __post_init__(self) -> None:
+        mode = str(self.group_filter_mode or "whitelist").strip().lower()
+        self.group_filter_mode = mode if mode in {"whitelist", "blacklist"} else "whitelist"
+        # Inclusive-anchor OneBot pagination requires page_size >= 2 to advance backward.
+        self.page_size = max(2, min(200, int(self.page_size)))
+
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> PluginConfig:
         """Create a validated PluginConfig from a mapping (e.g. AstrBotConfig)."""
@@ -72,9 +79,13 @@ class PluginConfig:
             return cls()
 
         tz = str(raw.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+        mode = str(raw.get("group_filter_mode") or "whitelist").strip().lower()
+        if mode not in {"whitelist", "blacklist"}:
+            mode = "whitelist"
         return cls(
+            group_filter_mode=mode,
             enabled_groups=_as_group_list(raw.get("enabled_groups")),
-            page_size=_as_int(raw.get("page_size"), 200, minimum=1, maximum=200),
+            page_size=_as_int(raw.get("page_size"), 200, minimum=2, maximum=200),
             tick_max_pages=_as_int(raw.get("tick_max_pages"), 20, minimum=1, maximum=200),
             tick_max_seconds=_as_float(raw.get("tick_max_seconds"), 8.0, minimum=0.5, maximum=60.0),
             server_call_delay=_as_float(
@@ -96,7 +107,10 @@ class PluginConfig:
         )
 
     def is_group_enabled(self, group_id: str | int) -> bool:
-        """Return True if the group is allowed by enabled_groups (empty means allow all)."""
+        """Return True if the group is allowed under the configured whitelist/blacklist mode."""
+        gid = str(group_id)
+        if self.group_filter_mode == "blacklist":
+            return gid not in self.enabled_groups
         if not self.enabled_groups:
             return True
-        return str(group_id) in self.enabled_groups
+        return gid in self.enabled_groups

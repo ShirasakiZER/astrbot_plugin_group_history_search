@@ -1,7 +1,13 @@
 """Core modules for astrbot_plugin_group_history_search."""
 
 from .config import PluginConfig
-from .fetcher import FetchPageResult, OneBotDialect, OneBotFetcher, OneBotNotReadyError
+from .fetcher import (
+    FetchPageResult,
+    GroupDisabledError,
+    OneBotDialect,
+    OneBotFetcher,
+    OneBotNotReadyError,
+)
 from .log import set_host_logger
 from .models import MessageRecord, QueryResult, SyncJob, TimeRange
 from .query import QueryService, format_timestamp, parse_time_range
@@ -10,6 +16,7 @@ from .worker import SyncWorker
 
 __all__ = [
     "FetchPageResult",
+    "GroupDisabledError",
     "HistoryStore",
     "MessageRecord",
     "OneBotDialect",

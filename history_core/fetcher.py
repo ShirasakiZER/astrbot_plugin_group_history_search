@@ -33,6 +33,10 @@ class OneBotNotReadyError(RuntimeError):
     """Raised when the OneBot adapter/client is not connected or temporarily unavailable."""
 
 
+class GroupDisabledError(RuntimeError):
+    """Raised when a group is disabled by whitelist/blacklist before or during fetch retries."""
+
+
 def format_exception(exc: BaseException) -> str:
     """Return a non-empty human-readable error string even when str(exc) is blank."""
     name = type(exc).__name__
@@ -71,21 +75,39 @@ class FetchPageResult:
     oldest_seq: int | None
     oldest_message_id: int | None
     has_native_seq: bool
+    parse_errors: int = 0
+
+
+def _check_error_envelope(resp: Any) -> None:
+    """Reject explicit OneBot failure envelopes before unwrapping data."""
+    if not isinstance(resp, dict):
+        return
+    status = resp.get("status")
+    if status is not None and str(status).strip().lower() in {"failed", "error"}:
+        detail = resp.get("wording") or resp.get("msg") or resp.get("message") or ""
+        raise RuntimeError(
+            f"OneBot action failed: status={status} retcode={resp.get('retcode')} {detail}".strip()
+        )
+    retcode = resp.get("retcode")
+    if isinstance(retcode, int) and not isinstance(retcode, bool) and retcode != 0:
+        detail = resp.get("wording") or resp.get("msg") or resp.get("message") or ""
+        raise RuntimeError(f"OneBot action failed: retcode={retcode} {detail}".strip())
 
 
 def _unwrap_action_response(resp: Any) -> Any:
     """Handle both aiocqhttp (already-unwrapped data) and raw OneBot envelope dicts."""
+    _check_error_envelope(resp)
     if isinstance(resp, dict) and "data" in resp and "messages" not in resp:
         return resp["data"]
     return resp
 
 
-def _extract_messages_list(resp: Any) -> list[dict[str, Any]]:
+def _extract_messages_list(resp: Any) -> list[Any]:
     payload = _unwrap_action_response(resp)
     if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
-        return [m for m in payload["messages"] if isinstance(m, dict)]
+        return list(payload["messages"])
     if isinstance(payload, list):
-        return [m for m in payload if isinstance(m, dict)]
+        return list(payload)
     raise ValueError(f"unexpected get_group_msg_history response shape: {type(payload).__name__}")
 
 
@@ -160,14 +182,19 @@ class OneBotFetcher:
         anchor: int | None = None,
         count: int = 200,
         use_message_id: bool = False,
+        should_continue: Callable[[], bool] | None = None,
     ) -> FetchPageResult:
         """Fetch one page of group message history with retry and exponential backoff."""
+        if should_continue is not None and not should_continue():
+            raise GroupDisabledError("group disabled before fetch")
+
         bot = self._resolve_client()
         if bot is None:
             raise OneBotNotReadyError("OneBot client is not available")
 
         dialect = await self.detect_dialect(bot)
-        effective_count = max(1, min(int(count), dialect.max_count))
+        # Inclusive-anchor pagination needs at least 2 items per page to advance backward.
+        effective_count = max(2, min(int(count), dialect.max_count))
 
         params: dict[str, Any] = {
             "group_id": int(group_id),
@@ -184,6 +211,8 @@ class OneBotFetcher:
         last_err: Exception | None = None
         raw_resp: Any = None
         for attempt in range(self.max_retries):
+            if should_continue is not None and not should_continue():
+                raise GroupDisabledError("group disabled before fetch attempt")
             try:
                 raw_resp = await bot.call_action("get_group_msg_history", **params)
                 last_err = None
@@ -191,6 +220,8 @@ class OneBotFetcher:
             except Exception as exc:
                 last_err = exc
                 if attempt + 1 < self.max_retries:
+                    if should_continue is not None and not should_continue():
+                        raise GroupDisabledError("group disabled before retry") from exc
                     delay = self.retry_base_delay * (2**attempt)
                     logger.warning(
                         "GroupHistory[fetch]: group=%s anchor=%s attempt=%d/%d failed: %s",
@@ -211,17 +242,23 @@ class OneBotFetcher:
         raw_messages = _extract_messages_list(raw_resp)
         records: list[MessageRecord] = []
         native_seq_count = 0
+        parse_errors = 0
 
         for item in raw_messages:
+            if not isinstance(item, dict):
+                parse_errors += 1
+                continue
             rec, is_native = normalize_onebot_message(
                 group_id,
                 item,
                 store_raw_json=self.store_raw_json,
             )
-            if rec is not None:
-                records.append(rec)
-                if is_native:
-                    native_seq_count += 1
+            if rec is None:
+                parse_errors += 1
+                continue
+            records.append(rec)
+            if is_native:
+                native_seq_count += 1
 
         has_native_seq = bool(records) and native_seq_count == len(records)
         if records and native_seq_count == 0:
@@ -236,6 +273,7 @@ class OneBotFetcher:
                 oldest_seq=None,
                 oldest_message_id=None,
                 has_native_seq=dialect.supports_seq,
+                parse_errors=parse_errors,
             )
 
         # Determine oldest message by (time, seq) rather than assuming index 0 is oldest.
@@ -250,6 +288,7 @@ class OneBotFetcher:
             oldest_seq=oldest.seq if has_native_seq else None,
             oldest_message_id=oldest.message_id,
             has_native_seq=has_native_seq,
+            parse_errors=parse_errors,
         )
 
 

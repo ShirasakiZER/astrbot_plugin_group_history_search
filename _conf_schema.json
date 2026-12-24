@@ -1,14 +1,21 @@
 {
+  "group_filter_mode": {
+    "description": "群过滤模式（白名单 / 黑名单）",
+    "type": "string",
+    "options": ["whitelist", "blacklist"],
+    "hint": "whitelist（白名单）：仅 enabled_groups 中的群启用（列表为空时允许所有群）；blacklist（黑名单）：屏蔽 enabled_groups 中的群，其余群全部启用。",
+    "default": "whitelist"
+  },
   "enabled_groups": {
-    "description": "启用群白名单",
+    "description": "群号列表（白名单 / 黑名单）",
     "type": "list",
-    "hint": "填写需要启用群聊记录缓存与查询的 QQ 群号列表；留空表示允许所有群。",
+    "hint": "配合 group_filter_mode 使用：白名单模式下留空表示允许所有群；黑名单模式下填写要禁用的群号。",
     "default": []
   },
   "page_size": {
     "description": "单页拉取条数",
     "type": "int",
-    "hint": "后台调用 get_group_msg_history 时的 count 参数，范围 1-200（NeroNet 上限 200）。",
+    "hint": "后台调用 get_group_msg_history 时的 count 参数，范围 2-200（包含锚点分页至少需 2 条，NeroNet 上限 200）。",
     "default": 200
   },
   "tick_max_pages": {

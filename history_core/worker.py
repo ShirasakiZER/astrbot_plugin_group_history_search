@@ -7,7 +7,7 @@ import contextlib
 import time
 
 from .config import PluginConfig
-from .fetcher import OneBotFetcher, OneBotNotReadyError, format_exception
+from .fetcher import GroupDisabledError, OneBotFetcher, OneBotNotReadyError, format_exception
 from .log import get_logger
 from .models import SyncJob
 from .store import HistoryStore
@@ -246,7 +246,17 @@ class SyncWorker:
                     anchor=anchor,
                     count=self.config.page_size,
                     use_message_id=use_message_id,
+                    should_continue=lambda: self.config.is_group_enabled(job.group_id),
                 )
+            except GroupDisabledError:
+                self._ephemeral_cursors.pop(job.id, None)
+                self.store.cancel_job(job.id, "group disabled by group filter")
+                logger.info(
+                    "GroupHistory[tick]: group=%s job=%d stop_reason=group_disabled",
+                    job.group_id,
+                    job.id,
+                )
+                return "group_disabled"
             except OneBotNotReadyError as exc:
                 err_text = format_exception(exc)
                 self._not_ready_backoff = (
@@ -314,16 +324,23 @@ class SyncWorker:
                 )
                 return "history_end"
 
-            # Non-empty page where every message failed to parse: do NOT mark coverage complete.
-            if not page.records:
+            # Any unparseable entry (null/non-dict/malformed) means page completeness cannot be proven.
+            if page.parse_errors > 0 or not page.records:
+                if page.records:
+                    self.store.insert_messages(page.records)
                 self._ephemeral_cursors.pop(job.id, None)
-                err_msg = f"failed to parse all {page.raw_count} message(s) on page"
+                err_msg = (
+                    f"page had {page.parse_errors}/{page.raw_count} unparseable message(s)"
+                    if page.parse_errors > 0
+                    else f"failed to parse all {page.raw_count} message(s) on page"
+                )
                 self.store.fail_job(job.id, err_msg)
                 logger.warning(
-                    "GroupHistory[fail]: group=%s job=%d raw=%d stop_reason=parse_failed",
+                    "GroupHistory[fail]: group=%s job=%d raw=%d parse_errors=%d stop_reason=parse_failed",
                     job.group_id,
                     job.id,
                     page.raw_count,
+                    page.parse_errors,
                 )
                 return "parse_failed"
 
@@ -360,8 +377,8 @@ class SyncWorker:
                 job.want_from,
             )
 
-            # 1) Reached or passed target start time.
-            if page.min_time is not None and page.min_time <= job.want_from:
+            # 1) Strictly crossed target start time (using `<` prevents missing same-second messages split across pages).
+            if page.min_time is not None and page.min_time < job.want_from:
                 self._ephemeral_cursors.pop(job.id, None)
                 self.store.complete_job_with_coverage(
                     job.id,
@@ -377,10 +394,14 @@ class SyncWorker:
                 )
                 return "reached_want_from"
 
-            # 2) Connected cleanly into an existing confirmed coverage interval that covers want_from.
+            # 2) Connected cleanly inside an existing confirmed coverage interval that covers want_from.
             if page.min_time is not None:
                 covering = self.store.find_covering_interval(job.group_id, page.min_time)
-                if covering is not None and covering.start_ts <= job.want_from:
+                if (
+                    covering is not None
+                    and covering.start_ts <= job.want_from
+                    and page.min_time < covering.end_ts
+                ):
                     self._ephemeral_cursors.pop(job.id, None)
                     self.store.complete_job_with_coverage(
                         job.id,

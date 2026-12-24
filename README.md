@@ -58,8 +58,9 @@ https://github.com/ShirasakiZER/astrbot_plugin_group_history_search
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `enabled_groups` | `[]` | 启用群白名单；留空表示允许所有群 |
-| `page_size` | `200` | 单页拉取条数（1–200） |
+| `group_filter_mode` | `whitelist` | 群过滤模式：`whitelist`（白名单）或 `blacklist`（黑名单） |
+| `enabled_groups` | `[]` | 群号列表；白名单模式下留空表示允许所有群，黑名单模式下填写要禁用的群号 |
+| `page_size` | `200` | 单页拉取条数（2–200） |
 | `tick_max_pages` | `20` | 后台单轮最大翻页数 |
 | `tick_max_seconds` | `8.0` | 后台单轮最大耗时（秒） |
 | `server_call_delay` | `0.25` | 页间请求延迟（秒） |
@@ -76,7 +77,7 @@ https://github.com/ShirasakiZER/astrbot_plugin_group_history_search
 
 ## 隐私与数据说明
 
-- **本地存储内容与默认范围**：插件以**明文 SQLite** 保存在 AstrBot 插件数据目录（`StarTools.get_data_dir()/history.db`），包含启用群的聊天文本、发言人 QQ 号、昵称或群名片及时间戳。默认开启实时采集（`live_capture=true`），且白名单 `enabled_groups` 默认为空（允许所有群）；请按需配置 `enabled_groups`，并告知相关群成员。
+- **本地存储内容与默认范围**：插件以**明文 SQLite** 保存在 AstrBot 插件数据目录（`StarTools.get_data_dir()/history.db`），包含启用群的聊天文本、发言人 QQ 号、昵称或群名片及时间戳。默认开启实时采集（`live_capture=true`），过滤模式默认为白名单且列表为空（允许所有群）；请按需配置 `group_filter_mode` 与 `enabled_groups`，并告知相关群成员。
 - **数据流向与模型调用**：插件本身不会主动向第三方上传缓存数据库；但当 LLM 调用 `search_group_history` 工具后，命中的聊天文本、发言人昵称/群名片及 QQ 号会作为工具结果返回给 AstrBot，并随对话上下文发送给所配置的模型服务商（若使用云端模型）。
 - **数据保留与清理**：`retention_days` 默认值为 `90`，仅作为机器人管理员手动执行 `/群记录 清理` 时的默认保留天数；**当前版本不会自动定时删除到期记录**。停用或卸载插件后可直接删除数据目录中的 `history.db`。
 

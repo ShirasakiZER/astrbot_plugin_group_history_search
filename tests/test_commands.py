@@ -158,3 +158,33 @@ def test_command_permissions_and_whitelist_guards(tmp_path: Path) -> None:
             await plugin.terminate()
 
     asyncio.run(_run())
+
+
+def test_group_filter_whitelist_and_blacklist_modes() -> None:
+    from history_core.config import PluginConfig
+
+    # Whitelist empty -> allow all
+    cfg_wl_empty = PluginConfig.from_mapping(
+        {"group_filter_mode": "whitelist", "enabled_groups": []}
+    )
+    assert cfg_wl_empty.is_group_enabled("111") is True
+
+    # Whitelist populated -> only listed groups allowed
+    cfg_wl = PluginConfig.from_mapping(
+        {"group_filter_mode": "whitelist", "enabled_groups": ["111", "222"]}
+    )
+    assert cfg_wl.is_group_enabled("111") is True
+    assert cfg_wl.is_group_enabled("333") is False
+
+    # Blacklist populated -> listed groups blocked, others allowed
+    cfg_bl = PluginConfig.from_mapping(
+        {"group_filter_mode": "blacklist", "enabled_groups": ["111"]}
+    )
+    assert cfg_bl.is_group_enabled("111") is False
+    assert cfg_bl.is_group_enabled("222") is True
+
+    # Blacklist empty -> allow all
+    cfg_bl_empty = PluginConfig.from_mapping(
+        {"group_filter_mode": "blacklist", "enabled_groups": []}
+    )
+    assert cfg_bl_empty.is_group_enabled("111") is True

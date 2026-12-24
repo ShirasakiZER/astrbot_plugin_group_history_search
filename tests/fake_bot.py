@@ -35,6 +35,10 @@ def make_raw_msg(
     return msg
 
 
+class ApiNotAvailable(Exception):
+    """Simulates aiocqhttp.exceptions.ApiNotAvailable with an empty message."""
+
+
 class FakeOneBotClient:
     """In-memory OneBot v11 mock with NeroNet 2.3.3 inclusive-anchor pagination."""
 
@@ -47,6 +51,8 @@ class FakeOneBotClient:
         descending: bool = False,
         fail_times: int = 0,
         always_fail: bool = False,
+        fail_exception: Exception | None = None,
+        not_ready: bool = False,
         stall_anchor: bool = False,
     ) -> None:
         # Store sorted ascending by (time, seq/message_id)
@@ -59,12 +65,17 @@ class FakeOneBotClient:
         self.descending = descending
         self.fail_times = fail_times
         self.always_fail = always_fail
+        self.fail_exception = fail_exception
+        self.not_ready = not_ready
         self.stall_anchor = stall_anchor
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._history_attempts = 0
 
     async def call_action(self, action: str, **params: Any) -> dict[str, Any]:
         self.calls.append((action, dict(params)))
+
+        if self.not_ready:
+            raise ApiNotAvailable()
 
         if action == "get_version_info":
             return {
@@ -77,6 +88,8 @@ class FakeOneBotClient:
 
         self._history_attempts += 1
         if self.always_fail or self._history_attempts <= self.fail_times:
+            if self.fail_exception is not None:
+                raise self.fail_exception
             raise RuntimeError("simulated OneBot RPC error")
 
         # NeroNet contract: never pass both message_id and message_seq

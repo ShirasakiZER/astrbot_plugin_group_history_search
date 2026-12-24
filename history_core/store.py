@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 import threading
 import time
@@ -10,9 +9,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .log import get_logger
 from .models import MessageRecord, SyncJob, TimeRange
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _escape_like(keyword: str) -> str:

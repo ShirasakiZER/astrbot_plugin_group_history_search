@@ -186,3 +186,78 @@ def test_worker_stops_at_history_end_and_guards_stalled_cursor(tmp_path: Path) -
         assert store.get_coverage("888") == []
     finally:
         store.close()
+
+
+def test_worker_requeues_when_adapter_not_ready_and_resumes_after_connect(tmp_path: Path) -> None:
+    """Reproduces BUG-1: docker kill recovery before aiocqhttp WS connects."""
+    msgs = _build_timeline(20)
+    bot = FakeOneBotClient(msgs)
+    store = HistoryStore(tmp_path / "test.db")
+    try:
+        cfg = PluginConfig(page_size=5, tick_max_pages=2, server_call_delay=0.0)
+        worker1 = SyncWorker(store, OneBotFetcher(bot, retry_base_delay=0.0), cfg)
+
+        # Fetch 2 pages and simulate crash while state='running'
+        job, _ = store.enqueue_job("529", 10_000, 11_140)
+        claimed = store.claim_next_job(set())
+        assert claimed is not None
+        assert asyncio.run(worker1.run_job_tick(claimed)) == "yield_budget"
+        saved_cursor = store.get_job(job.id).cursor_seq  # type: ignore[union-attr]
+        assert saved_cursor is not None
+
+        # Simulate crash recovery: state was 'running' -> recover_running_jobs -> 'queued'
+        store._conn.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (job.id,))
+        store._conn.commit()
+        assert store.recover_running_jobs() == 1
+
+        # Adapter exists in platform_manager but WS is not connected yet (raises ApiNotAvailable())
+        bot.not_ready = True
+        fetcher2 = OneBotFetcher(bot, retry_base_delay=0.0)
+        worker2 = SyncWorker(store, fetcher2, cfg)
+
+        reason = asyncio.run(worker2.run_next_tick())
+        assert reason == "client_not_ready"
+
+        requeued = store.get_job(job.id)
+        assert requeued is not None
+        assert requeued.state == "queued"
+        assert requeued.cursor_seq == saved_cursor
+        assert store.get_coverage("529") == []
+
+        # Adapter finishes connecting: dialect must NOT be stuck at 'unknown', job must complete
+        bot.not_ready = False
+        reasons = []
+        for _ in range(10):
+            r = asyncio.run(worker2.run_next_tick())
+            if r is None:
+                break
+            reasons.append(r)
+
+        assert reasons[-1] == "reached_want_from"
+        dialect = asyncio.run(fetcher2.detect_dialect(bot))
+        assert dialect.app_name == "NeroNet"
+        assert store.get_job(job.id).state == "done"  # type: ignore[union-attr]
+        assert store.get_coverage("529") == [TimeRange(10_000, 11_140)]
+        _, total = store.query_messages("529", 10_000, 11_140, limit=100)
+        assert total == 20
+    finally:
+        store.close()
+
+
+def test_worker_records_exception_class_when_error_message_is_empty(tmp_path: Path) -> None:
+    msgs = _build_timeline(5)
+    bot = FakeOneBotClient(msgs, always_fail=True, fail_exception=ValueError())
+    store = HistoryStore(tmp_path / "test.db")
+    try:
+        cfg = PluginConfig(page_size=10, tick_max_pages=5, server_call_delay=0.0)
+        worker = SyncWorker(store, OneBotFetcher(bot, max_retries=2, retry_base_delay=0.0), cfg)
+        job, _ = store.enqueue_job("529", 10_000, 10_240)
+
+        assert asyncio.run(worker.run_next_tick()) == "failed"
+        failed = store.get_job(job.id)
+        assert failed is not None
+        assert failed.state == "failed"
+        assert failed.error == "ValueError"
+        assert store.get_coverage("529") == []
+    finally:
+        store.close()

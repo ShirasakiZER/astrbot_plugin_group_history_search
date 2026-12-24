@@ -3,14 +3,51 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .log import get_logger
 from .models import MessageRecord, normalize_onebot_message
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+_TRANSIENT_EXC_NAMES = frozenset(
+    {
+        "ApiNotAvailable",
+        "NetworkError",
+        "ConnectionError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "BrokenPipeError",
+        "TimeoutError",
+        "ClientConnectorError",
+        "ClientConnectionError",
+        "ServerDisconnectedError",
+        "WebSocketException",
+    }
+)
+
+
+class OneBotNotReadyError(RuntimeError):
+    """Raised when the OneBot adapter/client is not connected or temporarily unavailable."""
+
+
+def format_exception(exc: BaseException) -> str:
+    """Return a non-empty human-readable error string even when str(exc) is blank."""
+    name = type(exc).__name__
+    detail = str(exc).strip()
+    return f"{name}: {detail}" if detail else name
+
+
+def is_transient_connection_error(exc: BaseException) -> bool:
+    """Return True if exc indicates the OneBot client is not yet connected or transiently unreachable."""
+    if isinstance(
+        exc,
+        (OneBotNotReadyError, ConnectionError, TimeoutError, asyncio.TimeoutError, OSError),
+    ):
+        return True
+    return type(exc).__name__ in _TRANSIENT_EXC_NAMES
 
 
 @dataclass(slots=True)
@@ -81,10 +118,14 @@ class OneBotFetcher:
         return self._resolve_client() is not None
 
     async def detect_dialect(self, client: Any | None = None) -> OneBotDialect:
-        """Detect OneBot backend dialect via get_version_info (cached per client instance)."""
+        """Detect OneBot backend dialect via get_version_info (cached per client instance).
+
+        If the client is not yet connected (e.g. ``ApiNotAvailable`` during AstrBot startup),
+        raises ``OneBotNotReadyError`` without caching ``app_name='unknown'``.
+        """
         bot = client if client is not None else self._resolve_client()
         if bot is None:
-            return OneBotDialect()
+            raise OneBotNotReadyError("OneBot client is not available")
 
         key = id(bot)
         if key in self._dialect_cache:
@@ -98,7 +139,12 @@ class OneBotFetcher:
                 dialect.app_name = str(info.get("app_name", "unknown") or "unknown")
                 dialect.app_version = str(info.get("app_version", "") or "")
         except Exception as exc:
-            logger.debug("get_version_info failed; using default OneBot dialect: %s", exc)
+            if is_transient_connection_error(exc):
+                raise OneBotNotReadyError(format_exception(exc)) from exc
+            logger.debug(
+                "get_version_info failed; using default OneBot dialect: %s",
+                format_exception(exc),
+            )
 
         self._dialect_cache[key] = dialect
         logger.info(
@@ -120,7 +166,7 @@ class OneBotFetcher:
         """Fetch one page of group message history with retry and exponential backoff."""
         bot = self._resolve_client()
         if bot is None:
-            raise RuntimeError("OneBot client is not available")
+            raise OneBotNotReadyError("OneBot client is not available")
 
         dialect = await self.detect_dialect(bot)
         effective_count = max(1, min(int(count), dialect.max_count))
@@ -154,12 +200,14 @@ class OneBotFetcher:
                         anchor,
                         attempt + 1,
                         self.max_retries,
-                        exc,
+                        format_exception(exc),
                     )
                     if delay > 0:
                         await asyncio.sleep(delay)
 
         if last_err is not None:
+            if is_transient_connection_error(last_err):
+                raise OneBotNotReadyError(format_exception(last_err)) from last_err
             raise last_err
 
         raw_messages = _extract_messages_list(raw_resp)

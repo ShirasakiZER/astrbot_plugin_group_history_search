@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import time
 
 from .config import PluginConfig
-from .fetcher import OneBotFetcher
+from .fetcher import OneBotFetcher, OneBotNotReadyError, format_exception
+from .log import get_logger
 from .models import SyncJob
 from .store import HistoryStore
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class SyncWorker:
@@ -36,6 +36,8 @@ class SyncWorker:
         self._group_locks: dict[str, asyncio.Lock] = {}
         self._job_events: dict[int, asyncio.Event] = {}
         self._semaphore = asyncio.Semaphore(max(1, config.max_concurrent_groups))
+        self._not_ready_backoff: float = 0.0
+        self._retry_after: float = 0.0
 
     def _get_group_lock(self, group_id: str) -> asyncio.Lock:
         lock = self._group_locks.get(group_id)
@@ -99,6 +101,14 @@ class SyncWorker:
                     await asyncio.wait_for(self._wakeup.wait(), timeout=2.0)
                 continue
 
+            now_mono = time.monotonic()
+            if self._retry_after > now_mono:
+                wait_sec = min(self._retry_after - now_mono, 2.0)
+                self._wakeup.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._wakeup.wait(), timeout=wait_sec)
+                continue
+
             dispatched_any = False
             while len(self._busy_groups) < self.config.max_concurrent_groups:
                 job = self.store.claim_next_job(self._busy_groups)
@@ -134,8 +144,9 @@ class SyncWorker:
             )
             raise
         except Exception as exc:
-            logger.exception("GroupHistory[worker]: unexpected error on job=%d: %s", job.id, exc)
-            self.store.fail_job(job.id, f"unexpected worker error: {exc}")
+            err_text = format_exception(exc)
+            logger.exception("GroupHistory[worker]: unexpected error on job=%d: %s", job.id, err_text)
+            self.store.fail_job(job.id, f"unexpected worker error: {err_text}")
         finally:
             self._busy_groups.discard(job.group_id)
             self._signal_job_progress(job.id)
@@ -198,17 +209,37 @@ class SyncWorker:
                     count=self.config.page_size,
                     use_message_id=use_message_id,
                 )
+            except OneBotNotReadyError as exc:
+                err_text = format_exception(exc)
+                self._not_ready_backoff = (
+                    2.0 if self._not_ready_backoff <= 0 else min(self._not_ready_backoff * 2.0, 15.0)
+                )
+                self._retry_after = time.monotonic() + self._not_ready_backoff
+                self.store.requeue_job(job.id, last_persisted_cursor)
+                logger.info(
+                    "GroupHistory[tick]: group=%s job=%d cursor=%s stop_reason=client_not_ready err=%s (retry in %.1fs)",
+                    job.group_id,
+                    job.id,
+                    last_persisted_cursor,
+                    err_text,
+                    self._not_ready_backoff,
+                )
+                return "client_not_ready"
             except Exception as exc:
+                err_text = format_exception(exc)
                 logger.warning(
                     "GroupHistory[tick]: group=%s job=%d cursor=%s stop_reason=failed err=%s",
                     job.group_id,
                     job.id,
                     last_persisted_cursor,
-                    exc,
+                    err_text,
                 )
-                self.store.fail_job(job.id, str(exc))
+                self.store.fail_job(job.id, err_text)
                 return "failed"
 
+            # Adapter responded normally; reset connection backoff.
+            self._not_ready_backoff = 0.0
+            self._retry_after = 0.0
             pages_fetched += 1
 
             if page.raw_count == 0 or not page.records:

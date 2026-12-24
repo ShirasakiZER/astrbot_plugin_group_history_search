@@ -21,6 +21,7 @@ try:
         SyncWorker,
         format_timestamp,
         parse_time_range,
+        set_host_logger,
     )
     from .history_core.models import normalize_onebot_message
 except ImportError:
@@ -33,6 +34,7 @@ except ImportError:
         SyncWorker,
         format_timestamp,
         parse_time_range,
+        set_host_logger,
     )
     from history_core.models import normalize_onebot_message  # type: ignore[no-redef]
 
@@ -49,6 +51,7 @@ class GroupHistoryPlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
         super().__init__(context)
+        set_host_logger(logger)
         self.raw_config = config
         self.plugin_config = PluginConfig.from_mapping(config)
         self._onebot_client: Any = None

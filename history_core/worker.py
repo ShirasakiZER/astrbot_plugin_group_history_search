@@ -1,0 +1,326 @@
+"""Resumable, budgeted, single-flight background backfill worker."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+
+from .config import PluginConfig
+from .fetcher import OneBotFetcher
+from .models import SyncJob
+from .store import HistoryStore
+
+logger = logging.getLogger(__name__)
+
+
+class SyncWorker:
+    """Background asyncio worker that consumes persistent backfill jobs from HistoryStore."""
+
+    def __init__(
+        self,
+        store: HistoryStore,
+        fetcher: OneBotFetcher,
+        config: PluginConfig,
+    ) -> None:
+        self.store = store
+        self.fetcher = fetcher
+        self.config = config
+
+        self._wakeup = asyncio.Event()
+        self._stop_event = asyncio.Event()
+        self._loop_task: asyncio.Task[None] | None = None
+        self._active_tasks: set[asyncio.Task[None]] = set()
+        self._busy_groups: set[str] = set()
+        self._group_locks: dict[str, asyncio.Lock] = {}
+        self._job_events: dict[int, asyncio.Event] = {}
+        self._semaphore = asyncio.Semaphore(max(1, config.max_concurrent_groups))
+
+    def _get_group_lock(self, group_id: str) -> asyncio.Lock:
+        lock = self._group_locks.get(group_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._group_locks[group_id] = lock
+        return lock
+
+    def start(self) -> None:
+        """Start the background dispatcher loop if not already running."""
+        if self._loop_task is not None and not self._loop_task.done():
+            return
+        self._stop_event.clear()
+        self._loop_task = asyncio.create_task(self._dispatch_loop(), name="group_history_worker")
+        self._wakeup.set()
+
+    async def stop(self) -> None:
+        """Gracefully stop the dispatcher and any in-flight job tasks."""
+        self._stop_event.set()
+        self._wakeup.set()
+        if self._loop_task is not None:
+            self._loop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._loop_task
+            self._loop_task = None
+
+        if self._active_tasks:
+            for task in list(self._active_tasks):
+                task.cancel()
+            await asyncio.gather(*self._active_tasks, return_exceptions=True)
+            self._active_tasks.clear()
+
+    def notify(self) -> None:
+        """Wake the dispatcher loop when new jobs are enqueued."""
+        self._wakeup.set()
+
+    async def wait_for_job(self, job_id: int, timeout: float) -> SyncJob | None:
+        """Wait briefly for a job to finish or complete at least one tick."""
+        if timeout <= 0:
+            return self.store.get_job(job_id)
+
+        current = self.store.get_job(job_id)
+        if current is None or current.state in {"done", "failed"}:
+            return current
+
+        ev = self._job_events.setdefault(job_id, asyncio.Event())
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(ev.wait(), timeout=timeout)
+        return self.store.get_job(job_id)
+
+    def _signal_job_progress(self, job_id: int) -> None:
+        ev = self._job_events.get(job_id)
+        if ev is not None:
+            ev.set()
+
+    async def _dispatch_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if not self.fetcher.has_client():
+                self._wakeup.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._wakeup.wait(), timeout=2.0)
+                continue
+
+            dispatched_any = False
+            while len(self._busy_groups) < self.config.max_concurrent_groups:
+                job = self.store.claim_next_job(self._busy_groups)
+                if job is None:
+                    break
+                dispatched_any = True
+                self._busy_groups.add(job.group_id)
+                task = asyncio.create_task(
+                    self._run_claimed_job(job),
+                    name=f"group_history_job_{job.id}",
+                )
+                self._active_tasks.add(task)
+                task.add_done_callback(self._active_tasks.discard)
+
+            if dispatched_any:
+                await asyncio.sleep(0)
+                continue
+
+            self._wakeup.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._wakeup.wait(), timeout=1.0)
+
+    async def _run_claimed_job(self, job: SyncJob) -> None:
+        try:
+            async with self._semaphore, self._get_group_lock(job.group_id):
+                await self.run_job_tick(job)
+        except asyncio.CancelledError:
+            # Leave job recoverable on shutdown; cursor_seq was already persisted per page.
+            cur_job = self.store.get_job(job.id)
+            self.store.requeue_job(
+                job.id,
+                cur_job.cursor_seq if cur_job is not None else job.cursor_seq,
+            )
+            raise
+        except Exception as exc:
+            logger.exception("GroupHistory[worker]: unexpected error on job=%d: %s", job.id, exc)
+            self.store.fail_job(job.id, f"unexpected worker error: {exc}")
+        finally:
+            self._busy_groups.discard(job.group_id)
+            self._signal_job_progress(job.id)
+            self._wakeup.set()
+
+    async def run_next_tick(self) -> str | None:
+        """Synchronously claim and run one tick for the next queued job (useful for tests)."""
+        job = self.store.claim_next_job(self._busy_groups)
+        if job is None:
+            return None
+        self._busy_groups.add(job.group_id)
+        try:
+            async with self._get_group_lock(job.group_id):
+                return await self.run_job_tick(job)
+        finally:
+            self._busy_groups.discard(job.group_id)
+            self._signal_job_progress(job.id)
+
+    async def run_job_tick(self, job: SyncJob) -> str:
+        """Execute up to one tick budget of pagination for a claimed job.
+
+        Returns a stop reason string:
+        - ``reached_want_from``
+        - ``hit_coverage``
+        - ``history_end``
+        - ``yield_budget``
+        - ``cursor_stalled``
+        - ``failed``
+        """
+        tick_start = time.monotonic()
+        pages_fetched = 0
+        # Durable cursor_seq is restored from DB; fallback message_id stays in memory only.
+        anchor: int | None = job.cursor_seq if job.cursor_seq and job.cursor_seq > 0 else None
+        use_message_id = False
+        last_persisted_cursor: int | None = anchor
+
+        while True:
+            if self._stop_event.is_set():
+                self.store.requeue_job(job.id, last_persisted_cursor)
+                return "yield_budget"
+
+            elapsed = time.monotonic() - tick_start
+            if pages_fetched >= self.config.tick_max_pages or (
+                pages_fetched > 0 and elapsed >= self.config.tick_max_seconds
+            ):
+                self.store.requeue_job(job.id, last_persisted_cursor)
+                logger.info(
+                    "GroupHistory[tick]: group=%s job=%d pages=%d cursor=%s stop_reason=yield_budget",
+                    job.group_id,
+                    job.id,
+                    pages_fetched,
+                    last_persisted_cursor,
+                )
+                return "yield_budget"
+
+            try:
+                page = await self.fetcher.fetch_page(
+                    job.group_id,
+                    anchor=anchor,
+                    count=self.config.page_size,
+                    use_message_id=use_message_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "GroupHistory[tick]: group=%s job=%d cursor=%s stop_reason=failed err=%s",
+                    job.group_id,
+                    job.id,
+                    last_persisted_cursor,
+                    exc,
+                )
+                self.store.fail_job(job.id, str(exc))
+                return "failed"
+
+            pages_fetched += 1
+
+            if page.raw_count == 0 or not page.records:
+                self.store.complete_job_with_coverage(
+                    job.id,
+                    job.group_id,
+                    job.want_from,
+                    job.want_to,
+                )
+                logger.info(
+                    "GroupHistory[tick]: group=%s job=%d page=%d cursor=%s inserted=0 stop_reason=history_end",
+                    job.group_id,
+                    job.id,
+                    pages_fetched,
+                    last_persisted_cursor,
+                )
+                return "history_end"
+
+            if page.has_native_seq and page.oldest_seq is not None:
+                next_anchor: int | None = page.oldest_seq
+                next_persisted_cursor: int | None = page.oldest_seq
+                use_message_id = False
+            else:
+                # Fallback backend without message_seq: keep message_id in memory only.
+                next_anchor = page.oldest_message_id
+                next_persisted_cursor = None
+                use_message_id = True
+
+            inserted = self.store.insert_messages_and_update_cursor(
+                job.id,
+                page.records,
+                next_persisted_cursor,
+            )
+            last_persisted_cursor = next_persisted_cursor
+
+            logger.info(
+                "GroupHistory[page]: group=%s job=%d page=%d anchor=%s next=%s raw=%d inserted=%d min_time=%s want_from=%d",
+                job.group_id,
+                job.id,
+                pages_fetched,
+                anchor,
+                next_anchor,
+                page.raw_count,
+                inserted,
+                page.min_time,
+                job.want_from,
+            )
+
+            # 1) Reached or passed target start time.
+            if page.min_time is not None and page.min_time <= job.want_from:
+                self.store.complete_job_with_coverage(
+                    job.id,
+                    job.group_id,
+                    job.want_from,
+                    job.want_to,
+                )
+                logger.info(
+                    "GroupHistory[done]: group=%s job=%d pages=%d stop_reason=reached_want_from",
+                    job.group_id,
+                    job.id,
+                    pages_fetched,
+                )
+                return "reached_want_from"
+
+            # 2) Connected cleanly into an existing confirmed coverage interval that covers want_from.
+            if page.min_time is not None:
+                covering = self.store.find_covering_interval(job.group_id, page.min_time)
+                if covering is not None and covering.start_ts <= job.want_from:
+                    self.store.complete_job_with_coverage(
+                        job.id,
+                        job.group_id,
+                        job.want_from,
+                        job.want_to,
+                    )
+                    logger.info(
+                        "GroupHistory[done]: group=%s job=%d pages=%d stop_reason=hit_coverage",
+                        job.group_id,
+                        job.id,
+                        pages_fetched,
+                    )
+                    return "hit_coverage"
+
+            # 3) Guard against non-advancing cursor (either reached earliest single message or server bug).
+            if next_anchor is None or (anchor is not None and next_anchor >= anchor):
+                if inserted == 0 and page.raw_count <= 1:
+                    self.store.complete_job_with_coverage(
+                        job.id,
+                        job.group_id,
+                        job.want_from,
+                        job.want_to,
+                    )
+                    logger.info(
+                        "GroupHistory[done]: group=%s job=%d pages=%d stop_reason=history_end",
+                        job.group_id,
+                        job.id,
+                        pages_fetched,
+                    )
+                    return "history_end"
+
+                self.store.fail_job(
+                    job.id,
+                    f"cursor did not advance (anchor={anchor}, next={next_anchor})",
+                )
+                logger.warning(
+                    "GroupHistory[fail]: group=%s job=%d anchor=%s next=%s stop_reason=cursor_stalled",
+                    job.group_id,
+                    job.id,
+                    anchor,
+                    next_anchor,
+                )
+                return "cursor_stalled"
+
+            anchor = next_anchor
+            if self.config.server_call_delay > 0:
+                await asyncio.sleep(self.config.server_call_delay)

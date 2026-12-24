@@ -1,0 +1,80 @@
+{
+  "enabled_groups": {
+    "description": "启用群白名单",
+    "type": "list",
+    "hint": "填写需要启用群聊记录缓存与查询的 QQ 群号列表；留空表示允许所有群。",
+    "default": []
+  },
+  "page_size": {
+    "description": "单页拉取条数",
+    "type": "int",
+    "hint": "后台调用 get_group_msg_history 时的 count 参数，范围 1-200（NeroNet 上限 200）。",
+    "default": 200
+  },
+  "tick_max_pages": {
+    "description": "单轮最大翻页数",
+    "type": "int",
+    "hint": "后台 worker 每次调度最多连续拉取的页数，超过后保存游标让出执行权。",
+    "default": 20
+  },
+  "tick_max_seconds": {
+    "description": "单轮最大耗时（秒）",
+    "type": "float",
+    "hint": "后台 worker 每次调度最多运行的秒数，超过后保存游标让出执行权。",
+    "default": 8.0
+  },
+  "server_call_delay": {
+    "description": "翻页请求间隔（秒）",
+    "type": "float",
+    "hint": "每页 OneBot 历史请求之间的等待时间，避免触发协议端限流。",
+    "default": 0.25
+  },
+  "retention_days": {
+    "description": "本地缓存保留天数",
+    "type": "int",
+    "hint": "超过该天数的本地消息会在清理时被裁剪（0 表示不自动按天数裁剪）。",
+    "default": 90
+  },
+  "query_default_days": {
+    "description": "默认查询最近天数",
+    "type": "int",
+    "hint": "LLM 调用工具未指定 start/end 时，默认查询最近多少天。",
+    "default": 7
+  },
+  "result_limit": {
+    "description": "单次查询默认返回条数",
+    "type": "int",
+    "hint": "工具默认最多返回的消息条数（硬上限 100）。",
+    "default": 50
+  },
+  "query_wait_seconds": {
+    "description": "查询遇缺口短等待时间（秒）",
+    "type": "float",
+    "hint": "查询发现缺口并入队后台补数后，最多短暂等待多少秒再读库返回（范围 0-5，0 表示完全不等待）。",
+    "default": 3.0
+  },
+  "on_query_sync": {
+    "description": "查询遇缺口自动后台补数",
+    "type": "bool",
+    "hint": "开启后，当查询窗口存在未覆盖区间时自动创建后台回填任务。",
+    "default": true
+  },
+  "live_capture": {
+    "description": "实时群消息入库",
+    "type": "bool",
+    "hint": "开启后，监听到的 QQ 群消息会直接写入本地 SQLite 缓存。",
+    "default": true
+  },
+  "store_raw_json": {
+    "description": "保存原始消息 JSON",
+    "type": "bool",
+    "hint": "是否将 OneBot 原始消息对象写入 raw_json 字段（默认关闭以节省磁盘空间）。",
+    "default": false
+  },
+  "timezone": {
+    "description": "时区",
+    "type": "string",
+    "hint": "解析和格式化时间所使用的 IANA 时区名。",
+    "default": "Asia/Shanghai"
+  }
+}

@@ -103,7 +103,9 @@ class GroupHistoryPlugin(Star):
                     name = getattr(meta_obj, "name", "")
                     if name == "aiocqhttp":
                         get_client = getattr(inst, "get_client", None)
-                        client = get_client() if callable(get_client) else getattr(inst, "bot", None)
+                        client = (
+                            get_client() if callable(get_client) else getattr(inst, "bot", None)
+                        )
                         if client is not None and hasattr(client, "call_action"):
                             self._onebot_client = client
                             return client
@@ -236,6 +238,31 @@ class GroupHistoryPlugin(Star):
     # Manual commands: /群记录 状态 | 补 | 清理
     # ------------------------------------------------------------------
 
+    def _validate_group_command(
+        self,
+        event: AstrMessageEvent,
+        *,
+        require_admin: bool = False,
+    ) -> tuple[str | None, str | None]:
+        """Validate platform, group scope, whitelist, and optional admin permission."""
+        if event.get_platform_name() != "aiocqhttp":
+            return None, "当前平台不支持 QQ 群聊记录管理（仅支持 aiocqhttp / OneBot v11）。"
+
+        group_id = event.get_group_id()
+        if not group_id:
+            return None, "请在群聊中使用此命令。"
+
+        if not self.plugin_config.is_group_enabled(group_id):
+            return None, f"当前群（{group_id}）未启用群聊记录缓存。"
+
+        if require_admin:
+            is_admin_fn = getattr(event, "is_admin", None)
+            is_admin = bool(is_admin_fn()) if callable(is_admin_fn) else False
+            if not is_admin:
+                return None, "仅机器人管理员可执行此操作。"
+
+        return str(group_id), None
+
     @filter.command_group("群记录")
     def group_history_cmd(self) -> None:
         """群聊记录管理指令组。"""
@@ -246,13 +273,13 @@ class GroupHistoryPlugin(Star):
         """查看当前群的本地缓存、覆盖区间和后台任务状态。"""
         self._try_start_worker()
         self._capture_client_from_event(event)
-        group_id = event.get_group_id()
-        if not group_id:
-            yield event.plain_result("请在群聊中使用此命令。")
+        group_id, err = self._validate_group_command(event)
+        if err or not group_id:
+            yield event.plain_result(err or "无法执行此命令。")
             return
 
         tz = self.plugin_config.timezone
-        stats = self.store.get_group_stats(str(group_id))
+        stats = self.store.get_group_stats(group_id)
         lines = [
             f"群 {group_id} 本地记录状态：",
             f"- 缓存消息数：{stats['message_count']}（FTS5: {'开启' if stats['fts_enabled'] else '关闭'}）",
@@ -292,16 +319,9 @@ class GroupHistoryPlugin(Star):
         """手动排队补拉指定时间窗口：/群记录 补 2026-12-20..2026-12-24 或 /群记录 补 3d"""
         self._try_start_worker()
         self._capture_client_from_event(event)
-        if event.get_platform_name() != "aiocqhttp":
-            yield event.plain_result("当前平台不支持 OneBot 历史补拉。")
-            return
-
-        group_id = event.get_group_id()
-        if not group_id:
-            yield event.plain_result("请在群聊中使用此命令。")
-            return
-        if not self.plugin_config.is_group_enabled(group_id):
-            yield event.plain_result(f"当前群（{group_id}）未启用群聊记录缓存。")
+        group_id, err = self._validate_group_command(event)
+        if err or not group_id:
+            yield event.plain_result(err or "无法执行此命令。")
             return
 
         spec = (time_spec or "").strip()
@@ -337,7 +357,7 @@ class GroupHistoryPlugin(Star):
             yield event.plain_result("指定时间范围在未来，无需补拉。")
             return
 
-        job, created = self.store.enqueue_job(str(group_id), start_ts, end_ts, now_ts=now_ts)
+        job, created = self.store.enqueue_job(group_id, start_ts, end_ts, now_ts=now_ts)
         self.worker.notify()
         tz = self.plugin_config.timezone
         action_word = "已排入后台任务" if created else "已有覆盖该窗口的活动任务"
@@ -346,21 +366,24 @@ class GroupHistoryPlugin(Star):
         )
 
     @group_history_cmd.command("清理")
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def cmd_prune(self, event: AstrMessageEvent, days: int = 0):
-        """清理当前群超过保留天数的旧记录：/群记录 清理 [天数]"""
-        group_id = event.get_group_id()
-        if not group_id:
-            yield event.plain_result("请在群聊中使用此命令。")
+        """清理当前群超过保留天数的旧记录（仅机器人管理员）：/群记录 清理 [天数]"""
+        group_id, err = self._validate_group_command(event, require_admin=True)
+        if err or not group_id:
+            yield event.plain_result(err or "无法执行此命令。")
             return
 
-        keep_days = days if isinstance(days, int) and days > 0 else self.plugin_config.retention_days
+        keep_days = (
+            days if isinstance(days, int) and days > 0 else self.plugin_config.retention_days
+        )
         if keep_days <= 0:
             yield event.plain_result("保留天数为 0，请指定天数，例如：/群记录 清理 90")
             return
 
         cutoff_ts = int(time.time()) - keep_days * 86400
-        deleted_msgs, trimmed_cov = self.store.prune_before(cutoff_ts, group_id=str(group_id))
+        deleted_msgs, trimmed_cov = self.store.prune_before(cutoff_ts, group_id=group_id)
         tz = self.plugin_config.timezone
         yield event.plain_result(
             f"已清理群 {group_id} 在 {format_timestamp(cutoff_ts, tz)} 之前的缓存："

@@ -15,10 +15,7 @@ from .fake_bot import FakeOneBotClient, make_raw_msg
 
 
 def _build_timeline(count: int, *, start_seq: int = 1000, start_ts: int = 10_000, step: int = 60):
-    return [
-        make_raw_msg(start_seq + i, start_ts + i * step, f"msg-{i}")
-        for i in range(count)
-    ]
+    return [make_raw_msg(start_seq + i, start_ts + i * step, f"msg-{i}") for i in range(count)]
 
 
 def test_worker_paginates_inclusive_anchor_and_stops_at_want_from(tmp_path: Path) -> None:
@@ -118,14 +115,18 @@ def test_worker_retries_and_fails_without_polluting_coverage(tmp_path: Path) -> 
     store = HistoryStore(tmp_path / "test.db")
     try:
         cfg = PluginConfig(page_size=20, tick_max_pages=5, server_call_delay=0.0)
-        worker_ok = SyncWorker(store, OneBotFetcher(bot_transient, max_retries=3, retry_base_delay=0.0), cfg)
+        worker_ok = SyncWorker(
+            store, OneBotFetcher(bot_transient, max_retries=3, retry_base_delay=0.0), cfg
+        )
         job_ok, _ = store.enqueue_job("529", 10_000, 10_540)
         assert asyncio.run(worker_ok.run_next_tick()) == "reached_want_from"
         assert store.get_job(job_ok.id).state == "done"  # type: ignore[union-attr]
 
         # Permanent failure after 3 retries leaves coverage untouched
         bot_fail = FakeOneBotClient(msgs, always_fail=True)
-        worker_fail = SyncWorker(store, OneBotFetcher(bot_fail, max_retries=3, retry_base_delay=0.0), cfg)
+        worker_fail = SyncWorker(
+            store, OneBotFetcher(bot_fail, max_retries=3, retry_base_delay=0.0), cfg
+        )
         job_fail, _ = store.enqueue_job("777", 10_000, 10_540)
         assert asyncio.run(worker_fail.run_next_tick()) == "failed"
 
@@ -258,6 +259,102 @@ def test_worker_records_exception_class_when_error_message_is_empty(tmp_path: Pa
         assert failed is not None
         assert failed.state == "failed"
         assert failed.error == "ValueError"
+        assert store.get_coverage("529") == []
+    finally:
+        store.close()
+
+
+def test_worker_cancels_jobs_for_disabled_groups_before_and_after_fetch(tmp_path: Path) -> None:
+    """Reproduces Audit 02: persisted jobs for removed groups must not fetch or write."""
+    msgs = _build_timeline(10)
+    bot = FakeOneBotClient(msgs)
+    store = HistoryStore(tmp_path / "test.db")
+    try:
+        job1, _ = store.enqueue_job("529", 10_000, 10_540)
+        cfg_disabled = PluginConfig(enabled_groups=["777"], page_size=10, server_call_delay=0.0)
+        worker = SyncWorker(store, OneBotFetcher(bot, retry_base_delay=0.0), cfg_disabled)
+
+        assert asyncio.run(worker.run_next_tick()) == "group_disabled"
+        assert bot.calls == []
+        assert store.get_job(job1.id).state == "cancelled"  # type: ignore[union-attr]
+        assert store.query_messages("529", 0, 20_000)[1] == 0
+        assert store.get_coverage("529") == []
+
+        # Mid-flight disable: group removed while fetch_page is awaiting response
+        cfg_live = PluginConfig(enabled_groups=["529"], page_size=10, server_call_delay=0.0)
+
+        def _disable_mid_flight() -> None:
+            cfg_live.enabled_groups = ["777"]
+
+        bot2 = FakeOneBotClient(msgs, on_history_call=_disable_mid_flight)
+        worker2 = SyncWorker(store, OneBotFetcher(bot2, retry_base_delay=0.0), cfg_live)
+        job2, _ = store.enqueue_job("529", 10_000, 10_540)
+        assert asyncio.run(worker2.run_next_tick()) == "group_disabled"
+        assert store.get_job(job2.id).state == "cancelled"  # type: ignore[union-attr]
+        assert store.query_messages("529", 0, 20_000)[1] == 0
+        assert store.get_coverage("529") == []
+    finally:
+        store.close()
+
+
+def test_worker_completes_multi_tick_pagination_without_message_seq(tmp_path: Path) -> None:
+    """Reproduces Audit 03: 10 messages without message_seq, page_size=3, tick_max_pages=2."""
+    msgs = [
+        make_raw_msg(
+            100 + i,
+            10_000 + i * 60,
+            f"noseq-{i}",
+            message_id=2000 + i,
+            include_seq=False,
+        )
+        for i in range(10)
+    ]
+    bot = FakeOneBotClient(msgs)
+    store = HistoryStore(tmp_path / "test.db")
+    try:
+        cfg = PluginConfig(page_size=3, tick_max_pages=2, server_call_delay=0.0)
+        worker = SyncWorker(store, OneBotFetcher(bot, retry_base_delay=0.0), cfg)
+        job, _ = store.enqueue_job("529", 10_000, 10_540)
+
+        reasons = []
+        for _ in range(10):
+            r = asyncio.run(worker.run_next_tick())
+            if r is None:
+                break
+            reasons.append(r)
+
+        assert reasons[-1] == "reached_want_from"
+        done_job = store.get_job(job.id)
+        assert done_job is not None
+        assert done_job.state == "done"
+        # Volatile message_id must never be persisted to jobs.cursor_seq
+        assert done_job.cursor_seq is None
+        assert store.get_coverage("529") == [TimeRange(10_000, 10_540)]
+        _, total = store.query_messages("529", 10_000, 10_540, limit=100)
+        assert total == 10
+    finally:
+        store.close()
+
+
+def test_worker_does_not_mark_coverage_on_unparseable_or_malformed_page(tmp_path: Path) -> None:
+    """Reproduces Audit 04: parse failure or malformed response must preserve coverage gap."""
+    store = HistoryStore(tmp_path / "test.db")
+    cfg = PluginConfig(page_size=10, tick_max_pages=5, server_call_delay=0.0)
+    try:
+        # 1) Non-empty page where every message fails normalization
+        bot_bad_msg = FakeOneBotClient([], raw_response={"messages": [{"broken": True}]})
+        worker1 = SyncWorker(store, OneBotFetcher(bot_bad_msg, retry_base_delay=0.0), cfg)
+        job1, _ = store.enqueue_job("529", 10_000, 11_000)
+        assert asyncio.run(worker1.run_next_tick()) == "parse_failed"
+        assert store.get_job(job1.id).state == "failed"  # type: ignore[union-attr]
+        assert store.get_coverage("529") == []
+
+        # 2) Malformed top-level response shape
+        bot_bad_shape = FakeOneBotClient([], raw_response={"unexpected": 123})
+        worker2 = SyncWorker(store, OneBotFetcher(bot_bad_shape, retry_base_delay=0.0), cfg)
+        job2, _ = store.enqueue_job("529", 10_000, 11_000)
+        assert asyncio.run(worker2.run_next_tick()) == "failed"
+        assert store.get_job(job2.id).state == "failed"  # type: ignore[union-attr]
         assert store.get_coverage("529") == []
     finally:
         store.close()

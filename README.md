@@ -48,7 +48,7 @@ https://github.com/ShirasakiZER/astrbot_plugin_group_history_search
 
 - `/群记录 状态`：查看本群缓存消息数、时间跨度、已确认覆盖区间及最近后台任务。
 - `/群记录 补 <起>..<止>`：手动排队补拉指定时间窗口，例如 `/群记录 补 2026-12-20..2026-12-24` 或 `/群记录 补 3d`。
-- `/群记录 清理 [天数]`：清理本群超过指定天数（默认按 `retention_days`）的旧消息，并同步裁剪对应覆盖区间。
+- `/群记录 清理 [天数]`（**仅机器人管理员**）：清理本群超过指定天数（默认按 `retention_days`）的旧消息，并同步裁剪对应覆盖区间。
 
 ---
 
@@ -63,7 +63,7 @@ https://github.com/ShirasakiZER/astrbot_plugin_group_history_search
 | `tick_max_pages` | `20` | 后台单轮最大翻页数 |
 | `tick_max_seconds` | `8.0` | 后台单轮最大耗时（秒） |
 | `server_call_delay` | `0.25` | 页间请求延迟（秒） |
-| `retention_days` | `90` | 本地缓存保留天数 |
+| `retention_days` | `90` | 手动清理时的默认保留天数（当前版本不会自动定时删除） |
 | `query_default_days` | `7` | 未指定时间时默认查询最近天数 |
 | `result_limit` | `50` | 工具单次默认返回条数（上限 100） |
 | `query_wait_seconds` | `3.0` | 查询遇缺口时的短等待上限（0–5 秒） |
@@ -76,8 +76,9 @@ https://github.com/ShirasakiZER/astrbot_plugin_group_history_search
 
 ## 隐私与数据说明
 
-- 本插件会将启用群的聊天文本、发言人 QQ 号、昵称/群名片和时间戳以**明文 SQLite** 形式保存在 AstrBot 插件数据目录（`StarTools.get_data_dir()/history.db`），不会上传到任何第三方服务。
-- 可通过 `enabled_groups` 限制仅在指定群启用，并通过 `retention_days` 与 `/群记录 清理` 定期裁剪历史数据；停用或卸载插件后可直接删除对应数据目录中的 `history.db`。
+- **本地存储内容与默认范围**：插件以**明文 SQLite** 保存在 AstrBot 插件数据目录（`StarTools.get_data_dir()/history.db`），包含启用群的聊天文本、发言人 QQ 号、昵称或群名片及时间戳。默认开启实时采集（`live_capture=true`），且白名单 `enabled_groups` 默认为空（允许所有群）；请按需配置 `enabled_groups`，并告知相关群成员。
+- **数据流向与模型调用**：插件本身不会主动向第三方上传缓存数据库；但当 LLM 调用 `search_group_history` 工具后，命中的聊天文本、发言人昵称/群名片及 QQ 号会作为工具结果返回给 AstrBot，并随对话上下文发送给所配置的模型服务商（若使用云端模型）。
+- **数据保留与清理**：`retention_days` 默认值为 `90`，仅作为机器人管理员手动执行 `/群记录 清理` 时的默认保留天数；**当前版本不会自动定时删除到期记录**。停用或卸载插件后可直接删除数据目录中的 `history.db`。
 
 ---
 
@@ -85,6 +86,7 @@ https://github.com/ShirasakiZER/astrbot_plugin_group_history_search
 
 ```bash
 pip install ruff pytest
+ruff format --check .
 ruff check .
 pytest -v
 ```

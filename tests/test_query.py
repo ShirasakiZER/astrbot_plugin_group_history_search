@@ -85,10 +85,7 @@ def test_query_returns_partial_and_enqueues_missing_ranges(tmp_path: Path) -> No
 
 
 def test_query_short_wait_completes_small_gap_and_returns_full(tmp_path: Path) -> None:
-    msgs = [
-        make_raw_msg(100 + i, 1_700_000_000 + i * 60, f"讨论版本发布 {i}")
-        for i in range(10)
-    ]
+    msgs = [make_raw_msg(100 + i, 1_700_000_000 + i * 60, f"讨论版本发布 {i}") for i in range(10)]
     bot = FakeOneBotClient(msgs)
     store = HistoryStore(tmp_path / "test.db")
     cfg = PluginConfig(page_size=20, server_call_delay=0.0, query_wait_seconds=2.0)

@@ -83,7 +83,9 @@ def test_job_dedup_merge_and_recovery(tmp_path: Path) -> None:
         # Claim job, save cursor, then simulate process restart recovery
         claimed = store.claim_next_job(set(), now_ts=13)
         assert claimed is not None and claimed.state == "running"
-        store.insert_messages_and_update_cursor(claimed.id, [_rec("529", 50, 2400, "hi")], 50, now_ts=14)
+        store.insert_messages_and_update_cursor(
+            claimed.id, [_rec("529", 50, 2400, "hi")], 50, now_ts=14
+        )
 
         recovered = store.recover_running_jobs(now_ts=15)
         assert recovered == 1

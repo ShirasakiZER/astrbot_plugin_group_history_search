@@ -30,9 +30,9 @@
     "default": 0.25
   },
   "retention_days": {
-    "description": "本地缓存保留天数",
+    "description": "手动清理默认保留天数",
     "type": "int",
-    "hint": "超过该天数的本地消息会在清理时被裁剪（0 表示不自动按天数裁剪）。",
+    "hint": "仅作为机器人管理员执行 /群记录 清理 时的默认保留天数（当前版本不会自动定时删除到期记录）。",
     "default": 90
   },
   "query_default_days": {

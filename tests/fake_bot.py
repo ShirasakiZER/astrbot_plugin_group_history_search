@@ -54,11 +54,13 @@ class FakeOneBotClient:
         fail_exception: Exception | None = None,
         not_ready: bool = False,
         stall_anchor: bool = False,
+        raw_response: Any = None,
+        on_history_call: Any = None,
     ) -> None:
         # Store sorted ascending by (time, seq/message_id)
         self._messages = sorted(
             messages,
-            key=lambda m: (m["time"], m.get("message_seq", m["message_id"])),
+            key=lambda m: (m.get("time", 0), m.get("message_seq", m.get("message_id", 0))),
         )
         self.app_name = app_name
         self.app_version = app_version
@@ -68,6 +70,8 @@ class FakeOneBotClient:
         self.fail_exception = fail_exception
         self.not_ready = not_ready
         self.stall_anchor = stall_anchor
+        self.raw_response = raw_response
+        self.on_history_call = on_history_call
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._history_attempts = 0
 
@@ -87,10 +91,15 @@ class FakeOneBotClient:
             raise ValueError(f"Unsupported action: {action}")
 
         self._history_attempts += 1
+        if callable(self.on_history_call):
+            self.on_history_call()
         if self.always_fail or self._history_attempts <= self.fail_times:
             if self.fail_exception is not None:
                 raise self.fail_exception
             raise RuntimeError("simulated OneBot RPC error")
+
+        if self.raw_response is not None:
+            return self.raw_response
 
         # NeroNet contract: never pass both message_id and message_seq
         assert not ("message_id" in params and "message_seq" in params)

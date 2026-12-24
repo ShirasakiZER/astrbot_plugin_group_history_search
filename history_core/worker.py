@@ -38,6 +38,8 @@ class SyncWorker:
         self._semaphore = asyncio.Semaphore(max(1, config.max_concurrent_groups))
         self._not_ready_backoff: float = 0.0
         self._retry_after: float = 0.0
+        # In-memory cursor fallback for backends lacking native message_seq (never persisted to SQLite).
+        self._ephemeral_cursors: dict[int, int] = {}
 
     def _get_group_lock(self, group_id: str) -> asyncio.Lock:
         lock = self._group_locks.get(group_id)
@@ -145,7 +147,9 @@ class SyncWorker:
             raise
         except Exception as exc:
             err_text = format_exception(exc)
-            logger.exception("GroupHistory[worker]: unexpected error on job=%d: %s", job.id, err_text)
+            logger.exception(
+                "GroupHistory[worker]: unexpected error on job=%d: %s", job.id, err_text
+            )
             self.store.fail_job(job.id, f"unexpected worker error: {err_text}")
         finally:
             self._busy_groups.discard(job.group_id)
@@ -173,17 +177,49 @@ class SyncWorker:
         - ``hit_coverage``
         - ``history_end``
         - ``yield_budget``
+        - ``group_disabled``
+        - ``client_not_ready``
+        - ``parse_failed``
         - ``cursor_stalled``
         - ``failed``
         """
+        if not self.config.is_group_enabled(job.group_id):
+            self._ephemeral_cursors.pop(job.id, None)
+            self.store.cancel_job(job.id, "group disabled by enabled_groups")
+            logger.info(
+                "GroupHistory[tick]: group=%s job=%d stop_reason=group_disabled",
+                job.group_id,
+                job.id,
+            )
+            return "group_disabled"
+
         tick_start = time.monotonic()
         pages_fetched = 0
-        # Durable cursor_seq is restored from DB; fallback message_id stays in memory only.
-        anchor: int | None = job.cursor_seq if job.cursor_seq and job.cursor_seq > 0 else None
-        use_message_id = False
-        last_persisted_cursor: int | None = anchor
+        # Durable cursor_seq is restored from DB; fallback message_id stays in process memory only.
+        if job.cursor_seq and job.cursor_seq > 0:
+            anchor: int | None = job.cursor_seq
+            use_message_id = False
+            last_persisted_cursor: int | None = anchor
+        elif job.id in self._ephemeral_cursors:
+            anchor = self._ephemeral_cursors[job.id]
+            use_message_id = True
+            last_persisted_cursor = None
+        else:
+            anchor = None
+            use_message_id = False
+            last_persisted_cursor = None
 
         while True:
+            if not self.config.is_group_enabled(job.group_id):
+                self._ephemeral_cursors.pop(job.id, None)
+                self.store.cancel_job(job.id, "group disabled by enabled_groups")
+                logger.info(
+                    "GroupHistory[tick]: group=%s job=%d stop_reason=group_disabled",
+                    job.group_id,
+                    job.id,
+                )
+                return "group_disabled"
+
             if self._stop_event.is_set():
                 self.store.requeue_job(job.id, last_persisted_cursor)
                 return "yield_budget"
@@ -192,13 +228,15 @@ class SyncWorker:
             if pages_fetched >= self.config.tick_max_pages or (
                 pages_fetched > 0 and elapsed >= self.config.tick_max_seconds
             ):
+                if use_message_id and anchor is not None:
+                    self._ephemeral_cursors[job.id] = anchor
                 self.store.requeue_job(job.id, last_persisted_cursor)
                 logger.info(
                     "GroupHistory[tick]: group=%s job=%d pages=%d cursor=%s stop_reason=yield_budget",
                     job.group_id,
                     job.id,
                     pages_fetched,
-                    last_persisted_cursor,
+                    last_persisted_cursor if not use_message_id else anchor,
                 )
                 return "yield_budget"
 
@@ -212,9 +250,13 @@ class SyncWorker:
             except OneBotNotReadyError as exc:
                 err_text = format_exception(exc)
                 self._not_ready_backoff = (
-                    2.0 if self._not_ready_backoff <= 0 else min(self._not_ready_backoff * 2.0, 15.0)
+                    2.0
+                    if self._not_ready_backoff <= 0
+                    else min(self._not_ready_backoff * 2.0, 15.0)
                 )
                 self._retry_after = time.monotonic() + self._not_ready_backoff
+                if use_message_id and anchor is not None:
+                    self._ephemeral_cursors[job.id] = anchor
                 self.store.requeue_job(job.id, last_persisted_cursor)
                 logger.info(
                     "GroupHistory[tick]: group=%s job=%d cursor=%s stop_reason=client_not_ready err=%s (retry in %.1fs)",
@@ -227,6 +269,7 @@ class SyncWorker:
                 return "client_not_ready"
             except Exception as exc:
                 err_text = format_exception(exc)
+                self._ephemeral_cursors.pop(job.id, None)
                 logger.warning(
                     "GroupHistory[tick]: group=%s job=%d cursor=%s stop_reason=failed err=%s",
                     job.group_id,
@@ -237,12 +280,25 @@ class SyncWorker:
                 self.store.fail_job(job.id, err_text)
                 return "failed"
 
+            # Re-verify group authorization after awaiting network I/O before any DB write.
+            if not self.config.is_group_enabled(job.group_id):
+                self._ephemeral_cursors.pop(job.id, None)
+                self.store.cancel_job(job.id, "group disabled by enabled_groups")
+                logger.info(
+                    "GroupHistory[tick]: group=%s job=%d stop_reason=group_disabled",
+                    job.group_id,
+                    job.id,
+                )
+                return "group_disabled"
+
             # Adapter responded normally; reset connection backoff.
             self._not_ready_backoff = 0.0
             self._retry_after = 0.0
             pages_fetched += 1
 
-            if page.raw_count == 0 or not page.records:
+            # Legitimate empty page: reached the beginning of group history.
+            if page.raw_count == 0:
+                self._ephemeral_cursors.pop(job.id, None)
                 self.store.complete_job_with_coverage(
                     job.id,
                     job.group_id,
@@ -258,15 +314,31 @@ class SyncWorker:
                 )
                 return "history_end"
 
+            # Non-empty page where every message failed to parse: do NOT mark coverage complete.
+            if not page.records:
+                self._ephemeral_cursors.pop(job.id, None)
+                err_msg = f"failed to parse all {page.raw_count} message(s) on page"
+                self.store.fail_job(job.id, err_msg)
+                logger.warning(
+                    "GroupHistory[fail]: group=%s job=%d raw=%d stop_reason=parse_failed",
+                    job.group_id,
+                    job.id,
+                    page.raw_count,
+                )
+                return "parse_failed"
+
             if page.has_native_seq and page.oldest_seq is not None:
                 next_anchor: int | None = page.oldest_seq
                 next_persisted_cursor: int | None = page.oldest_seq
                 use_message_id = False
+                self._ephemeral_cursors.pop(job.id, None)
             else:
-                # Fallback backend without message_seq: keep message_id in memory only.
+                # Fallback backend without message_seq: keep message_id in process memory only.
                 next_anchor = page.oldest_message_id
                 next_persisted_cursor = None
                 use_message_id = True
+                if next_anchor is not None:
+                    self._ephemeral_cursors[job.id] = next_anchor
 
             inserted = self.store.insert_messages_and_update_cursor(
                 job.id,
@@ -290,6 +362,7 @@ class SyncWorker:
 
             # 1) Reached or passed target start time.
             if page.min_time is not None and page.min_time <= job.want_from:
+                self._ephemeral_cursors.pop(job.id, None)
                 self.store.complete_job_with_coverage(
                     job.id,
                     job.group_id,
@@ -308,6 +381,7 @@ class SyncWorker:
             if page.min_time is not None:
                 covering = self.store.find_covering_interval(job.group_id, page.min_time)
                 if covering is not None and covering.start_ts <= job.want_from:
+                    self._ephemeral_cursors.pop(job.id, None)
                     self.store.complete_job_with_coverage(
                         job.id,
                         job.group_id,
@@ -324,6 +398,7 @@ class SyncWorker:
 
             # 3) Guard against non-advancing cursor (either reached earliest single message or server bug).
             if next_anchor is None or (anchor is not None and next_anchor >= anchor):
+                self._ephemeral_cursors.pop(job.id, None)
                 if inserted == 0 and page.raw_count <= 1:
                     self.store.complete_job_with_coverage(
                         job.id,

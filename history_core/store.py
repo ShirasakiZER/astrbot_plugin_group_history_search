@@ -553,6 +553,25 @@ class HistoryStore:
             )
             self._conn.commit()
 
+    def cancel_job(
+        self,
+        job_id: int,
+        reason: str,
+        now_ts: int | None = None,
+    ) -> None:
+        """Mark a job cancelled (e.g. group removed from whitelist), leaving coverage untouched."""
+        ts = int(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET state = 'cancelled', error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (reason[:500], ts, job_id),
+            )
+            self._conn.commit()
+
     def get_job(self, job_id: int) -> SyncJob | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

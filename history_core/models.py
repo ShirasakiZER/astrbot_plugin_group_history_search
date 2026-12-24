@@ -71,10 +71,7 @@ class QueryResult:
 
 def _unescape_cq(text: str) -> str:
     return (
-        text.replace("&#91;", "[")
-        .replace("&#93;", "]")
-        .replace("&#44;", ",")
-        .replace("&amp;", "&")
+        text.replace("&#91;", "[").replace("&#93;", "]").replace("&#44;", ",").replace("&amp;", "&")
     )
 
 

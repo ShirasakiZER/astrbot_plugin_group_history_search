@@ -82,13 +82,11 @@ def _unwrap_action_response(resp: Any) -> Any:
 
 def _extract_messages_list(resp: Any) -> list[dict[str, Any]]:
     payload = _unwrap_action_response(resp)
-    if isinstance(payload, dict):
-        msgs = payload.get("messages")
-        if isinstance(msgs, list):
-            return [m for m in msgs if isinstance(m, dict)]
+    if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
+        return [m for m in payload["messages"] if isinstance(m, dict)]
     if isinstance(payload, list):
         return [m for m in payload if isinstance(m, dict)]
-    return []
+    raise ValueError(f"unexpected get_group_msg_history response shape: {type(payload).__name__}")
 
 
 class OneBotFetcher:

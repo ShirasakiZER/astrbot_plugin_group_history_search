@@ -2,7 +2,7 @@
 
 给 AstrBot 中的 LLM 装上 QQ 群聊记忆：**本地 SQLite 缓存 + 后台按需补数 + 断点续传**，查询秒回不超时。
 
-> 仅支持 `aiocqhttp`（OneBot v11）平台（已针对 NeroNet ≥ 2.3.3、NapCat、LLOneBot 等支持 `get_group_msg_history` + `message_seq` 的实现设计）。
+> 仅支持 `aiocqhttp`（OneBot v11）平台。已在 **NeroNet ≥ 2.3.3** 完成全套真机验收；同时按通用 `get_group_msg_history` 协议兼容 **NapCat**、**LLOneBot** 等支持 `message_seq` 的 OneBot v11 实现（缺 `message_seq` 时自动退回内存 `message_id` 翻页）。
 
 ---
 
@@ -17,8 +17,6 @@
 ---
 
 ## 安装
-
-> 当前处于真机测试阶段，尚未上架 AstrBot 插件市场。
 
 在 AstrBot WebUI 的 **插件管理 → 手动安装插件** 中填入仓库地址：
 

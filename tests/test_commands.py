@@ -225,3 +225,18 @@ def test_group_filter_whitelist_and_blacklist_modes() -> None:
     assert cfg_bad_mode.is_group_enabled("529") is False
     assert cfg_bad_mode.is_group_enabled("777") is False
     assert cfg_bad_mode.config_warnings
+
+    # Full-width digits and leading zeros normalize to canonical decimal group IDs
+    cfg_fullwidth = PluginConfig.from_mapping(
+        {"group_filter_mode": "blacklist", "enabled_groups": ["５２９"]}
+    )
+    assert cfg_fullwidth.enabled_groups == ["529"]
+    assert cfg_fullwidth.is_group_enabled("529") is False
+    assert cfg_fullwidth.is_group_enabled("777") is True
+
+    cfg_leading_zero = PluginConfig.from_mapping(
+        {"group_filter_mode": "blacklist", "enabled_groups": ["0529"]}
+    )
+    assert cfg_leading_zero.enabled_groups == ["529"]
+    assert cfg_leading_zero.is_group_enabled("529") is False
+    assert cfg_leading_zero.is_group_enabled("777") is True

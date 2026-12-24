@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,6 +41,17 @@ def _as_bool(value: Any, default: bool) -> bool:
         if lowered in {"false", "0", "no", "off"}:
             return False
     return default
+
+
+def _normalize_group_id(token: str) -> str | None:
+    """Normalize a QQ group ID token (including full-width digits / leading zeros) to canonical decimal."""
+    nfkc = unicodedata.normalize("NFKC", token).strip()
+    if not nfkc or not nfkc.isascii() or not nfkc.isdigit():
+        return None
+    val = int(nfkc)
+    if val <= 0:
+        return None
+    return str(val)
 
 
 def _parse_group_list(value: Any) -> tuple[list[str], list[str], bool]:
@@ -84,14 +96,19 @@ def _parse_group_list(value: Any) -> tuple[list[str], list[str], bool]:
             )
 
         for token in tokens:
-            if not token.isdigit():
+            canonical = _normalize_group_id(token)
+            if canonical is None:
                 warnings.append(
-                    f"enabled_groups 包含无效群号 '{token}'（群号必须为纯数字），已忽略该项"
+                    f"enabled_groups 包含无效群号 '{token}'（群号必须为正整数），已忽略该项"
                 )
                 continue
-            if token not in seen:
-                seen.add(token)
-                parsed.append(token)
+            if canonical != token:
+                warnings.append(
+                    f"enabled_groups 项 '{token}' 已规范化为标准十进制群号 '{canonical}'"
+                )
+            if canonical not in seen:
+                seen.add(canonical)
+                parsed.append(canonical)
 
     has_fatal_error = len(parsed) == 0
     if has_fatal_error:
@@ -197,7 +214,8 @@ class PluginConfig:
         """Return True if the group is allowed under the configured whitelist/blacklist mode."""
         if self._filter_invalid:
             return False
-        gid = str(group_id).strip()
+        raw_gid = str(group_id).strip()
+        gid = _normalize_group_id(raw_gid) or raw_gid
         if self.group_filter_mode == "blacklist":
             return gid not in self.enabled_groups
         if not self.enabled_groups:

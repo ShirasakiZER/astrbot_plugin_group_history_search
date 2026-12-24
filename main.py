@@ -1,4 +1,4 @@
-"""AstrBot plugin entry point for astrbot_plugin_group_history."""
+"""AstrBot plugin entry point for astrbot_plugin_group_history_search."""
 
 from __future__ import annotations
 
@@ -38,11 +38,11 @@ except ImportError:
 
 
 @register(
-    "astrbot_plugin_group_history",
+    "astrbot_plugin_group_history_search",
     "ShirasakiZER",
     "给 LLM 按关键词、时间范围、发言人查询当前 QQ 群聊记录。本地 SQLite 缓存，查询秒回；缺失数据后台回填，可断点续传。",
     "1.0.0",
-    "https://github.com/ShirasakiZER/astrbot_plugin_group_history",
+    "https://github.com/ShirasakiZER/astrbot_plugin_group_history_search",
 )
 class GroupHistoryPlugin(Star):
     """AstrBot plugin providing fast local QQ group history search and background backfill."""

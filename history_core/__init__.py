@@ -1,4 +1,4 @@
-"""Core modules for astrbot_plugin_group_history."""
+"""Core modules for astrbot_plugin_group_history_search."""
 
 from .config import PluginConfig
 from .fetcher import FetchPageResult, OneBotDialect, OneBotFetcher

@@ -1,4 +1,4 @@
-# astrbot_plugin_group_history
+# astrbot_plugin_group_history_search
 
 给 AstrBot 中的 LLM 装上 QQ 群聊记忆：**本地 SQLite 缓存 + 后台按需补数 + 断点续传**，查询秒回不超时。
 
@@ -23,7 +23,7 @@
 在 AstrBot WebUI 的 **插件管理 → 手动安装插件** 中填入仓库地址：
 
 ```text
-https://github.com/ShirasakiZER/astrbot_plugin_group_history
+https://github.com/ShirasakiZER/astrbot_plugin_group_history_search
 ```
 
 ---

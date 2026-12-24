@@ -255,3 +255,11 @@ def test_group_filter_whitelist_and_blacklist_modes() -> None:
     assert cfg_leading_zero.enabled_groups == ["529"]
     assert cfg_leading_zero.is_group_enabled("529") is False
     assert cfg_leading_zero.is_group_enabled("777") is True
+
+    # Mixed valid + invalid entry in blacklist (e.g. ["777", "529x"]) must fail closed
+    cfg_mixed_invalid = PluginConfig.from_mapping(
+        {"group_filter_mode": "blacklist", "enabled_groups": ["777", "529x"]}
+    )
+    assert cfg_mixed_invalid.is_group_enabled("529") is False
+    assert cfg_mixed_invalid.is_group_enabled("777") is False
+    assert any("529x" in w for w in cfg_mixed_invalid.config_warnings)

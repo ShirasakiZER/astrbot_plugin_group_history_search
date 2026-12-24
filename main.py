@@ -253,6 +253,12 @@ class GroupHistoryPlugin(Star):
             return None, "请在群聊中使用此命令。"
 
         if not self.plugin_config.is_group_enabled(group_id):
+            if self.plugin_config.config_warnings:
+                return (
+                    None,
+                    f"当前群（{group_id}）未启用群聊记录缓存，且检测到配置告警："
+                    + "；".join(self.plugin_config.config_warnings[:2]),
+                )
             return None, f"当前群（{group_id}）未启用群聊记录缓存。"
 
         if require_admin:

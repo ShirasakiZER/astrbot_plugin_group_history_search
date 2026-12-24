@@ -54,16 +54,16 @@ def _normalize_group_id(token: str) -> str | None:
     return str(val)
 
 
-def _parse_group_list(value: Any) -> tuple[list[str], list[str], bool]:
+def _parse_group_list(value: Any) -> tuple[list[str], list[str], bool, bool]:
     """Parse enabled_groups, splitting comma/whitespace-separated entries and validating digits.
 
-    Returns ``(groups, warnings, has_fatal_error)``.
+    Returns ``(groups, warnings, has_fatal_error, has_invalid_token)``.
     - An explicitly empty list ``[]`` (or ``None``) is valid and means "allow all groups".
     - A non-empty list containing only blank/invalid entries sets ``has_fatal_error=True``
       so misconfiguration fails closed rather than silently enabling all groups.
     """
     if value is None:
-        return [], [], False
+        return [], [], False, False
     if isinstance(value, str):
         raw_items: list[Any] = [value]
     elif isinstance(value, (list, tuple, set)):
@@ -73,14 +73,16 @@ def _parse_group_list(value: Any) -> tuple[list[str], list[str], bool]:
             [],
             [f"enabled_groups 类型无效（{type(value).__name__}），已暂停群采集以防误放行"],
             True,
+            True,
         )
 
     if not raw_items:
-        return [], [], False
+        return [], [], False, False
 
     parsed: list[str] = []
     seen: set[str] = set()
     warnings: list[str] = []
+    has_invalid_token = False
 
     for item in raw_items:
         raw_text = str(item)
@@ -98,8 +100,9 @@ def _parse_group_list(value: Any) -> tuple[list[str], list[str], bool]:
         for token in tokens:
             canonical = _normalize_group_id(token)
             if canonical is None:
+                has_invalid_token = True
                 warnings.append(
-                    f"enabled_groups 包含无效群号 '{token}'（群号必须为正整数），已忽略该项"
+                    f"enabled_groups 包含无效群号 '{token}'（群号必须为正整数），请修正"
                 )
                 continue
             if canonical != token:
@@ -115,7 +118,7 @@ def _parse_group_list(value: Any) -> tuple[list[str], list[str], bool]:
         warnings.append(
             "enabled_groups 非空但未解析出任何有效 QQ 群号，已自动暂停群采集以防误放行所有群"
         )
-    return parsed, warnings, has_fatal_error
+    return parsed, warnings, has_fatal_error, has_invalid_token
 
 
 @dataclass(slots=True)
@@ -159,13 +162,21 @@ class PluginConfig:
                     self.config_warnings.append(msg)
 
         # Normalize direct Python-side construction too (e.g. PluginConfig(enabled_groups=["529,777"])).
-        groups, group_warnings, fatal_groups = _parse_group_list(self.enabled_groups)
+        groups, group_warnings, fatal_groups, has_invalid_token = _parse_group_list(
+            self.enabled_groups
+        )
         self.enabled_groups = groups
         for w in group_warnings:
             if w not in self.config_warnings:
                 self.config_warnings.append(w)
-        if fatal_groups:
+        if fatal_groups or (self.group_filter_mode == "blacklist" and has_invalid_token):
             self._filter_invalid = True
+            if self.group_filter_mode == "blacklist" and has_invalid_token:
+                bl_msg = (
+                    "黑名单包含无效群号，已暂停群采集以防误放行目标群，请修正 enabled_groups 后重载"
+                )
+                if bl_msg not in self.config_warnings:
+                    self.config_warnings.append(bl_msg)
 
         for w in self.config_warnings:
             logger.warning("GroupHistory[config]: %s", w)
@@ -183,7 +194,14 @@ class PluginConfig:
         raw_mode = raw.get("group_filter_mode")
         mode = "whitelist" if raw_mode is None or str(raw_mode).strip() == "" else str(raw_mode)
 
-        groups, warnings, fatal_groups = _parse_group_list(raw.get("enabled_groups"))
+        groups, warnings, fatal_groups, has_invalid_token = _parse_group_list(
+            raw.get("enabled_groups")
+        )
+        is_blacklist_invalid = mode.strip().lower() == "blacklist" and has_invalid_token
+        if is_blacklist_invalid:
+            warnings.append(
+                "黑名单包含无效群号，已暂停群采集以防误放行目标群，请修正 enabled_groups 后重载"
+            )
         return cls(
             group_filter_mode=mode,
             enabled_groups=groups,
@@ -207,7 +225,7 @@ class PluginConfig:
                 raw.get("max_concurrent_groups"), 2, minimum=1, maximum=8
             ),
             config_warnings=warnings,
-            _filter_invalid=fatal_groups,
+            _filter_invalid=fatal_groups or is_blacklist_invalid,
         )
 
     def is_group_enabled(self, group_id: str | int) -> bool:

@@ -188,3 +188,40 @@ def test_group_filter_whitelist_and_blacklist_modes() -> None:
         {"group_filter_mode": "blacklist", "enabled_groups": []}
     )
     assert cfg_bl_empty.is_group_enabled("111") is True
+
+    # Comma-separated (half-width & full-width) paste in blacklist must block both groups
+    cfg_comma = PluginConfig.from_mapping(
+        {"group_filter_mode": "blacklist", "enabled_groups": ["529,777"]}
+    )
+    assert cfg_comma.is_group_enabled("529") is False
+    assert cfg_comma.is_group_enabled("777") is False
+    assert cfg_comma.is_group_enabled("888") is True
+    assert cfg_comma.config_warnings
+
+    cfg_cn_comma = PluginConfig.from_mapping(
+        {"group_filter_mode": "blacklist", "enabled_groups": ["529，777"]}
+    )
+    assert cfg_cn_comma.is_group_enabled("529") is False
+    assert cfg_cn_comma.is_group_enabled("777") is False
+
+    # Blank-only or non-numeric non-empty list must fail closed (never silently allow all)
+    cfg_blank = PluginConfig.from_mapping(
+        {"group_filter_mode": "blacklist", "enabled_groups": [" "]}
+    )
+    assert cfg_blank.is_group_enabled("529") is False
+    assert cfg_blank.is_group_enabled("777") is False
+    assert cfg_blank.config_warnings
+
+    # Legacy config omitting group_filter_mode defaults to whitelist
+    cfg_legacy = PluginConfig.from_mapping({"enabled_groups": ["529"]})
+    assert cfg_legacy.group_filter_mode == "whitelist"
+    assert cfg_legacy.is_group_enabled("529") is True
+    assert cfg_legacy.is_group_enabled("777") is False
+
+    # Unknown group_filter_mode must fail closed rather than silently falling back
+    cfg_bad_mode = PluginConfig.from_mapping(
+        {"group_filter_mode": "unknown_mode", "enabled_groups": ["529"]}
+    )
+    assert cfg_bad_mode.is_group_enabled("529") is False
+    assert cfg_bad_mode.is_group_enabled("777") is False
+    assert cfg_bad_mode.config_warnings

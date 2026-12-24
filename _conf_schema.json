@@ -1,15 +1,20 @@
 {
   "group_filter_mode": {
-    "description": "群过滤模式（白名单 / 黑名单）",
+    "description": "群过滤模式",
     "type": "string",
     "options": ["whitelist", "blacklist"],
-    "hint": "whitelist（白名单）：仅 enabled_groups 中的群启用（列表为空时允许所有群）；blacklist（黑名单）：屏蔽 enabled_groups 中的群，其余群全部启用。",
+    "labels": ["白名单", "黑名单"],
+    "subtitles": [
+      "只允许名单内的群，空列表允许所有群",
+      "只禁止名单内的群，空列表允许所有群"
+    ],
+    "hint": "切换模式会沿用原名单。请核对群号，建议每项只填一个纯数字 QQ 群号（也兼容中英文逗号分隔）。",
     "default": "whitelist"
   },
   "enabled_groups": {
     "description": "群号列表（白名单 / 黑名单）",
     "type": "list",
-    "hint": "配合 group_filter_mode 使用：白名单模式下留空表示允许所有群；黑名单模式下填写要禁用的群号。",
+    "hint": "每项填写一个纯数字 QQ 群号（也兼容中英文逗号分隔）。白名单模式下空列表表示允许所有群；黑名单模式下填写要禁用的群号。",
     "default": []
   },
   "page_size": {

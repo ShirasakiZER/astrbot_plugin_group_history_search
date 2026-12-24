@@ -96,6 +96,5 @@ pytest -v
 
 ## 灵感来源与许可
 
-- 灵感来源：[kawayiYokami/astrbot_plugin_angel_eye](https://github.com/kawayiYokami/astrbot_plugin_angel_eye)（AGPL-3.0）。
-- 本插件为完全独立实现，未复用其源代码、注释、测试数据或图标资源。
+- 本项目的功能设计受到 [Angel Eye](https://github.com/kawayiYokami/astrbot_plugin_angel_eye)（AGPL-3.0）启发，采用独立的代码架构和技术实现，包括显式多区间覆盖管理、持久化后台任务及断点续传机制。
 - 本项目采用 **GNU AGPL-3.0** 许可证开源。

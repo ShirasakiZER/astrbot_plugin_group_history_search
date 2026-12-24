@@ -43,7 +43,7 @@ except ImportError:
     "astrbot_plugin_group_history_search",
     "ShirasakiZER",
     "给 LLM 按关键词、时间范围、发言人查询当前 QQ 群聊记录。本地 SQLite 缓存，查询秒回；缺失数据后台回填，可断点续传。",
-    "1.0.0",
+    "1.0.1",
     "https://github.com/ShirasakiZER/astrbot_plugin_group_history_search",
 )
 class GroupHistoryPlugin(Star):

@@ -1,6 +1,6 @@
 name: astrbot_plugin_group_history_search
 author: ShirasakiZER
-version: "1.0.0"
+version: "1.0.1"
 desc: 给 LLM 按关键词、时间范围、发言人查询当前 QQ 群聊记录。本地 SQLite 缓存，查询秒回；缺失数据后台回填，可断点续传。
 display_name: 群聊记录查询
 short_desc: 给 LLM 装上群聊记忆：本地缓存 + 后台补数，查询秒回

@@ -1,6 +1,6 @@
 [project]
 name = "astrbot-plugin-group-history-search"
-version = "1.0.0"
+version = "1.0.1"
 description = "AstrBot plugin for local-cached QQ group chat history search with resumable background backfill"
 requires-python = ">=3.10"
 license = { text = "AGPL-3.0-or-later" }

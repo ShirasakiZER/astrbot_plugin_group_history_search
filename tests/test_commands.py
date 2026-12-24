@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import logging
 import sys
 import types
 from pathlib import Path
@@ -59,8 +58,24 @@ def _install_astrbot_stubs(data_dir: Path) -> None:
         def get_data_dir() -> Path:
             return data_dir
 
+    class _StubLogger:
+        def debug(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def info(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def warning(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def error(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def exception(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
     api_mod.AstrBotConfig = dict  # type: ignore[attr-defined]
-    api_mod.logger = logging.getLogger("test_astrbot")  # type: ignore[attr-defined]
+    api_mod.logger = _StubLogger()  # type: ignore[attr-defined]
     event_mod.AstrMessageEvent = object  # type: ignore[attr-defined]
     event_mod.filter = _Filter  # type: ignore[attr-defined]
     star_mod.Context = object  # type: ignore[attr-defined]

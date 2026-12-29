@@ -77,6 +77,18 @@
     "hint": "开启后，监听到的 QQ 群消息会直接写入本地 SQLite 缓存。",
     "default": true
   },
+  "auto_warmup_days": {
+    "description": "活跃群自动预热天数",
+    "type": "int",
+    "hint": "当启用群首次收到消息且本地尚无覆盖记录时（以及显式白名单内的群启动时），自动低优先级后台补拉最近多少天的历史（范围 0-30，0 表示关闭）。",
+    "default": 3
+  },
+  "auto_sync_interval_hours": {
+    "description": "定时增量补齐间隔（小时）",
+    "type": "float",
+    "hint": "每隔多少小时自动为已知启用群补齐上次覆盖终点到当前时间的增量缺口，防止停机或断连产生断档（范围 0-168，0 表示关闭）。",
+    "default": 6.0
+  },
   "store_raw_json": {
     "description": "保存原始消息 JSON",
     "type": "bool",

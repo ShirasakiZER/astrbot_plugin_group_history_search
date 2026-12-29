@@ -465,3 +465,47 @@ def test_recheck_disabled_before_retry_stops_after_single_call(tmp_path: Path) -
         assert store.query_messages("529", 0, 20_000)[1] == 0
     finally:
         store.close()
+
+
+def test_auto_warmup_and_periodic_catchup_respect_filter_and_priority(tmp_path: Path) -> None:
+    from history_core.models import JOB_PRIORITY_LOW
+
+    store = HistoryStore(tmp_path / "test.db")
+    bot = FakeOneBotClient([])
+    now_ts = 1_798_500_000
+    try:
+        cfg = PluginConfig(
+            group_filter_mode="whitelist",
+            enabled_groups=["529", "777"],
+            auto_warmup_days=3,
+            auto_sync_interval_hours=6.0,
+            server_call_delay=0.0,
+        )
+        worker = SyncWorker(store, OneBotFetcher(bot, retry_base_delay=0.0), cfg)
+
+        # Disabled group 999 is ignored by warmup
+        assert worker.schedule_warmup_if_needed("999", now_ts=now_ts) is None
+
+        # Active enabled group 529 with no coverage gets a 3-day low-priority warmup job
+        j_warm = worker.schedule_warmup_if_needed("529", now_ts=now_ts)
+        assert j_warm is not None
+        assert j_warm.priority == JOB_PRIORITY_LOW
+        assert (j_warm.want_from, j_warm.want_to) == (now_ts - 3 * 86400, now_ts)
+
+        # Second call for 529 in same process is a fast no-op
+        assert worker.schedule_warmup_if_needed("529", now_ts=now_ts + 10) is None
+
+        # Give group 777 existing coverage ending 2 hours ago, and group 999 (disabled) old coverage
+        store.add_coverage("777", now_ts - 86400, now_ts - 7200)
+        store.add_coverage("999", now_ts - 86400, now_ts - 7200)
+
+        # Periodic catch-up schedules incremental [latest_end+1, now] for 777 and skips disabled 999
+        count = worker.run_periodic_catchup_once(now_ts=now_ts)
+        assert count == 1
+        jobs_777 = store.list_jobs("777")
+        assert len(jobs_777) == 1
+        assert jobs_777[0].priority == JOB_PRIORITY_LOW
+        assert (jobs_777[0].want_from, jobs_777[0].want_to) == (now_ts - 7200 + 1, now_ts)
+        assert store.list_jobs("999") == []
+    finally:
+        store.close()

@@ -42,6 +42,10 @@ class TimeRange:
     end_ts: int
 
 
+JOB_PRIORITY_HIGH = 0
+JOB_PRIORITY_LOW = 10
+
+
 @dataclass(slots=True)
 class SyncJob:
     """Persistent background backfill job."""
@@ -54,6 +58,7 @@ class SyncJob:
     state: str
     error: str | None
     updated_at: int
+    priority: int = JOB_PRIORITY_LOW
 
 
 @dataclass(slots=True)

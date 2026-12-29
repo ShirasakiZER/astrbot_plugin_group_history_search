@@ -9,7 +9,14 @@ from .fetcher import (
     OneBotNotReadyError,
 )
 from .log import set_host_logger
-from .models import MessageRecord, QueryResult, SyncJob, TimeRange
+from .models import (
+    JOB_PRIORITY_HIGH,
+    JOB_PRIORITY_LOW,
+    MessageRecord,
+    QueryResult,
+    SyncJob,
+    TimeRange,
+)
 from .query import QueryService, format_timestamp, parse_time_range
 from .store import HistoryStore
 from .worker import SyncWorker
@@ -18,6 +25,8 @@ __all__ = [
     "FetchPageResult",
     "GroupDisabledError",
     "HistoryStore",
+    "JOB_PRIORITY_HIGH",
+    "JOB_PRIORITY_LOW",
     "MessageRecord",
     "OneBotDialect",
     "OneBotFetcher",

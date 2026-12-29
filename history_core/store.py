@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .log import get_logger
-from .models import MessageRecord, SyncJob, TimeRange
+from .models import JOB_PRIORITY_HIGH, JOB_PRIORITY_LOW, MessageRecord, SyncJob, TimeRange
 
 logger = get_logger(__name__)
 
@@ -77,7 +77,8 @@ class HistoryStore:
                     cursor_seq  INTEGER,
                     state       TEXT    NOT NULL DEFAULT 'queued',
                     error       TEXT,
-                    updated_at  INTEGER
+                    updated_at  INTEGER,
+                    priority    INTEGER NOT NULL DEFAULT 10
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_jobs_state
@@ -86,6 +87,18 @@ class HistoryStore:
                 CREATE INDEX IF NOT EXISTS idx_jobs_group_state
                     ON jobs(group_id, state);
                 """
+            )
+
+            # Non-destructive migration for existing v1.0.x databases lacking jobs.priority.
+            job_cols = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            if "priority" not in job_cols:
+                self._conn.execute(
+                    f"ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT {JOB_PRIORITY_LOW}"
+                )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_state_priority ON jobs(state, priority, id)"
             )
 
             # Optional FTS5 trigram index for fast substring search (SQLite >= 3.34).
@@ -361,6 +374,12 @@ class HistoryStore:
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> SyncJob:
+        keys = row.keys()
+        priority = (
+            int(row["priority"])
+            if "priority" in keys and row["priority"] is not None
+            else JOB_PRIORITY_LOW
+        )
         return SyncJob(
             id=int(row["id"]),
             group_id=row["group_id"],
@@ -370,6 +389,7 @@ class HistoryStore:
             state=row["state"],
             error=row["error"],
             updated_at=int(row["updated_at"]) if row["updated_at"] is not None else 0,
+            priority=priority,
         )
 
     def enqueue_job(
@@ -378,9 +398,12 @@ class HistoryStore:
         want_from: int,
         want_to: int,
         now_ts: int | None = None,
+        *,
+        priority: int = JOB_PRIORITY_HIGH,
     ) -> tuple[SyncJob, bool]:
         """Enqueue a backfill job, deduplicating/merging with overlapping queued/running jobs.
 
+        Lower ``priority`` numbers run first (0 = user query/manual, 10 = background warmup/sync).
         Returns ``(job, created_or_expanded)``.
         """
         gid = str(group_id)
@@ -388,6 +411,7 @@ class HistoryStore:
         w_to = int(want_to)
         if w_to < w_from:
             w_from, w_to = w_to, w_from
+        prio = int(priority)
         ts = int(now_ts if now_ts is not None else time.time())
 
         with self._lock:
@@ -396,7 +420,7 @@ class HistoryStore:
                     """
                     SELECT * FROM jobs
                     WHERE group_id = ? AND state IN ('queued', 'running')
-                    ORDER BY id ASC
+                    ORDER BY priority ASC, id ASC
                     """,
                     (gid,),
                 ).fetchall()
@@ -404,22 +428,39 @@ class HistoryStore:
                 for row in existing_rows:
                     ex_from = int(row["want_from"])
                     ex_to = int(row["want_to"])
+                    ex_prio = (
+                        int(row["priority"]) if row["priority"] is not None else JOB_PRIORITY_LOW
+                    )
                     # Already fully covered by an active job
                     if ex_from <= w_from and ex_to >= w_to:
+                        # Promote priority if a higher-priority request hits a queued background job
+                        if row["state"] == "queued" and prio < ex_prio:
+                            self._conn.execute(
+                                "UPDATE jobs SET priority = ?, updated_at = ? WHERE id = ?",
+                                (prio, ts, row["id"]),
+                            )
+                            self._conn.commit()
+                            promoted = self._conn.execute(
+                                "SELECT * FROM jobs WHERE id = ?",
+                                (row["id"],),
+                            ).fetchone()
+                            assert promoted is not None
+                            return self._row_to_job(promoted), False
                         return self._row_to_job(row), False
                     # Merge into overlapping/adjacent queued job
                     if row["state"] == "queued" and not (w_to < ex_from - 1 or w_from > ex_to + 1):
                         new_from = min(ex_from, w_from)
                         new_to = max(ex_to, w_to)
+                        new_prio = min(ex_prio, prio)
                         # If new_to expanded beyond old want_to, reset cursor so newer tail is fetched
                         new_cursor = None if new_to > ex_to else row["cursor_seq"]
                         self._conn.execute(
                             """
                             UPDATE jobs
-                            SET want_from = ?, want_to = ?, cursor_seq = ?, updated_at = ?
+                            SET want_from = ?, want_to = ?, cursor_seq = ?, priority = ?, updated_at = ?
                             WHERE id = ?
                             """,
-                            (new_from, new_to, new_cursor, ts, row["id"]),
+                            (new_from, new_to, new_cursor, new_prio, ts, row["id"]),
                         )
                         self._conn.commit()
                         updated = self._conn.execute(
@@ -431,10 +472,12 @@ class HistoryStore:
 
                 cur = self._conn.execute(
                     """
-                    INSERT INTO jobs (group_id, want_from, want_to, cursor_seq, state, error, updated_at)
-                    VALUES (?, ?, ?, NULL, 'queued', NULL, ?)
+                    INSERT INTO jobs (
+                        group_id, want_from, want_to, cursor_seq, state, error, updated_at, priority
+                    )
+                    VALUES (?, ?, ?, NULL, 'queued', NULL, ?, ?)
                     """,
-                    (gid, w_from, w_to, ts),
+                    (gid, w_from, w_to, ts, prio),
                 )
                 job_id = cur.lastrowid
                 self._conn.commit()
@@ -468,11 +511,11 @@ class HistoryStore:
         busy_groups: set[str],
         now_ts: int | None = None,
     ) -> SyncJob | None:
-        """Claim the oldest queued job whose group is not currently busy."""
+        """Claim the highest-priority (lowest number), oldest queued job for a non-busy group."""
         ts = int(now_ts if now_ts is not None else time.time())
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM jobs WHERE state = 'queued' ORDER BY id ASC"
+                "SELECT * FROM jobs WHERE state = 'queued' ORDER BY priority ASC, id ASC"
             ).fetchall()
             for row in rows:
                 if row["group_id"] in busy_groups:
@@ -651,6 +694,30 @@ class HistoryStore:
             except Exception:
                 self._conn.rollback()
                 raise
+
+    def list_known_groups(self) -> list[str]:
+        """Return distinct group_ids that have local messages or coverage."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT group_id FROM coverage
+                UNION
+                SELECT DISTINCT group_id FROM messages
+                ORDER BY group_id ASC
+                """
+            ).fetchall()
+        return [str(r["group_id"]) for r in rows if r["group_id"]]
+
+    def get_latest_coverage_end(self, group_id: str) -> int | None:
+        """Return the latest confirmed coverage end_ts for a group, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(end_ts) AS max_end FROM coverage WHERE group_id = ?",
+                (str(group_id),),
+            ).fetchone()
+        if row is None or row["max_end"] is None:
+            return None
+        return int(row["max_end"])
 
     def get_group_stats(self, group_id: str) -> dict[str, Any]:
         """Return cache summary for a single group."""

@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import PluginConfig
-from .models import QueryResult
+from .models import JOB_PRIORITY_HIGH, QueryResult
 from .store import HistoryStore
 from .worker import SyncWorker
 
@@ -177,7 +177,13 @@ class QueryService:
         first_job_id: int | None = None
         if missing and self.config.on_query_sync:
             for rng in missing:
-                job, _ = self.store.enqueue_job(group_id, rng.start_ts, rng.end_ts, now_ts=now_val)
+                job, _ = self.store.enqueue_job(
+                    group_id,
+                    rng.start_ts,
+                    rng.end_ts,
+                    now_ts=now_val,
+                    priority=JOB_PRIORITY_HIGH,
+                )
                 if first_job_id is None:
                     first_job_id = job.id
                 queued = True

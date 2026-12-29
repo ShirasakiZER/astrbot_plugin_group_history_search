@@ -13,6 +13,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 
 try:
     from .history_core import (
+        JOB_PRIORITY_HIGH,
         HistoryStore,
         MessageRecord,
         OneBotFetcher,
@@ -26,6 +27,7 @@ try:
     from .history_core.models import normalize_onebot_message
 except ImportError:
     from history_core import (  # type: ignore[no-redef]
+        JOB_PRIORITY_HIGH,
         HistoryStore,
         MessageRecord,
         OneBotFetcher,
@@ -43,7 +45,7 @@ except ImportError:
     "astrbot_plugin_group_history_search",
     "ShirasakiZER",
     "给 LLM 按关键词、时间范围、发言人查询当前 QQ 群聊记录。本地 SQLite 缓存，查询秒回；缺失数据后台回填，可断点续传。",
-    "1.0.1",
+    "1.1.0",
     "https://github.com/ShirasakiZER/astrbot_plugin_group_history_search",
 )
 class GroupHistoryPlugin(Star):
@@ -168,16 +170,18 @@ class GroupHistoryPlugin(Star):
                 return
 
             self._capture_client_from_event(event)
-            if not self.plugin_config.live_capture:
-                return
-
             group_id = event.get_group_id()
             if not group_id or not self.plugin_config.is_group_enabled(group_id):
                 return
 
-            record = self._extract_live_record(event, str(group_id))
-            if record is not None:
-                self.store.insert_messages([record])
+            gid = str(group_id)
+            if self.plugin_config.live_capture:
+                record = self._extract_live_record(event, gid)
+                if record is not None:
+                    self.store.insert_messages([record])
+
+            # Proactively warm up recent history for active groups with no coverage yet.
+            self.worker.schedule_warmup_if_needed(gid)
         except Exception as exc:
             logger.debug("GroupHistory[live]: failed to capture group message: %s", exc)
 
@@ -363,7 +367,13 @@ class GroupHistoryPlugin(Star):
             yield event.plain_result("指定时间范围在未来，无需补拉。")
             return
 
-        job, created = self.store.enqueue_job(group_id, start_ts, end_ts, now_ts=now_ts)
+        job, created = self.store.enqueue_job(
+            group_id,
+            start_ts,
+            end_ts,
+            now_ts=now_ts,
+            priority=JOB_PRIORITY_HIGH,
+        )
         self.worker.notify()
         tz = self.plugin_config.timezone
         action_word = "已排入后台任务" if created else "已有覆盖该窗口的活动任务"

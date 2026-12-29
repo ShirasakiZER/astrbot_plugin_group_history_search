@@ -123,3 +123,55 @@ def test_query_filters_and_prune_trims_coverage(tmp_path: Path) -> None:
         assert store.get_coverage("529") == [TimeRange(2500, 3500)]
     finally:
         store.close()
+
+
+def test_job_priority_ordering_promotion_and_legacy_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    from history_core.models import JOB_PRIORITY_HIGH, JOB_PRIORITY_LOW
+
+    # Simulate an existing v1.0.x database whose jobs table lacks the priority column
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE jobs (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id    TEXT    NOT NULL,
+            want_from   INTEGER NOT NULL,
+            want_to     INTEGER NOT NULL,
+            cursor_seq  INTEGER,
+            state       TEXT    NOT NULL DEFAULT 'queued',
+            error       TEXT,
+            updated_at  INTEGER
+        );
+        INSERT INTO jobs (group_id, want_from, want_to, cursor_seq, state, error, updated_at)
+        VALUES ('100', 1000, 2000, NULL, 'queued', NULL, 10);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = HistoryStore(db_path)
+    try:
+        # Legacy row preserved and defaulted to JOB_PRIORITY_LOW
+        legacy_jobs = store.list_jobs("100")
+        assert len(legacy_jobs) == 1
+        assert legacy_jobs[0].priority == JOB_PRIORITY_LOW
+
+        # Enqueue a high-priority user query for another group -> must be claimed before low-priority job
+        j_high, _ = store.enqueue_job("200", 1000, 2000, now_ts=20, priority=JOB_PRIORITY_HIGH)
+        claimed_first = store.claim_next_job(set(), now_ts=21)
+        assert claimed_first is not None
+        assert claimed_first.id == j_high.id
+        assert claimed_first.group_id == "200"
+
+        # High-priority query hitting existing queued low-priority job promotes its priority
+        promoted, created = store.enqueue_job(
+            "100", 1200, 1800, now_ts=22, priority=JOB_PRIORITY_HIGH
+        )
+        assert created is False
+        assert promoted.id == legacy_jobs[0].id
+        assert promoted.priority == JOB_PRIORITY_HIGH
+    finally:
+        store.close()

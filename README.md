@@ -10,7 +10,7 @@
 
 - **工具调用永不阻塞**：`search_group_history` 只读取本地 SQLite（可选 0–5 秒短等待），绝不直接同步翻页，彻底规避 AstrBot 120 秒工具超时。
 - **显式覆盖区间（不靠 MIN/MAX 推断）**：独立 `coverage` 表记录已完整抓取的时间窗口，失败或中断绝不写入伪覆盖，避免历史空洞被永远跳过。
-- **后台按需回填 + 断点续传**：遇到未覆盖的时间缺口自动入队后台任务；按 `message_seq` + 显式 `count`（默认 200）翻页，单群单飞、每轮有页数/耗时预算，重启 AstrBot 后从持久化游标续跑。
+- **后台按需回填 + 自动预热 + 断点续传**：活跃群自动低优先级预热近期历史并定时增量补齐，减少首次查询等待；用户查询与手动补拉高优先级插队；按 `message_seq` + 显式 `count`（默认 200）翻页，单群单飞、每轮有页数/耗时预算，重启 AstrBot 后从持久化游标续跑。
 - **实时入库**：监听群消息事件直接写入本地库，减少后续回填压力。
 - **零第三方运行依赖**：仅使用 Python 标准库（`sqlite3`、`asyncio`、`zoneinfo` 等），在支持的 SQLite 版本上自动启用 FTS5 trigram 中文子串检索，否则平滑回退 `LIKE`。
 
@@ -76,6 +76,8 @@ https://github.com/ShirasakiZER/astrbot_plugin_group_history_search
 | `query_wait_seconds` | `3.0` | 查询遇缺口时的短等待上限（0–5 秒） |
 | `on_query_sync` | `true` | 查询遇缺口时是否自动排后台补数 |
 | `live_capture` | `true` | 是否开启实时群消息入库 |
+| `auto_warmup_days` | `3` | 活跃群首次无覆盖时自动低优先级预热天数（0–30，0 关闭） |
+| `auto_sync_interval_hours` | `6.0` | 已知启用群定时增量补齐间隔小时数（0–168，0 关闭） |
 | `store_raw_json` | `false` | 是否保存原始 OneBot 消息 JSON |
 | `timezone` | `Asia/Shanghai` | 时间解析与展示时区 |
 
@@ -83,7 +85,7 @@ https://github.com/ShirasakiZER/astrbot_plugin_group_history_search
 
 ## 隐私与数据说明
 
-- **本地存储内容与默认范围**：插件以**明文 SQLite** 保存在 AstrBot 插件数据目录（`StarTools.get_data_dir()/history.db`），包含启用群的聊天文本、发言人 QQ 号、昵称或群名片及时间戳。默认开启实时采集（`live_capture=true`），过滤模式默认为白名单且列表为空（允许所有群）；请按需配置 `group_filter_mode` 与 `enabled_groups`，并告知相关群成员。
+- **本地存储内容与默认范围**：插件以**明文 SQLite** 保存在 AstrBot 插件数据目录（`StarTools.get_data_dir()/history.db`），包含启用群的聊天文本、发言人 QQ 号、昵称或群名片及时间戳。默认开启实时采集（`live_capture=true`）、活跃群 3 天自动预热（`auto_warmup_days=3`）与每 6 小时定时增量补齐（`auto_sync_interval_hours=6`），过滤模式默认为白名单且列表为空（允许所有群）；请按需配置 `group_filter_mode`、`enabled_groups` 及自动预热参数，并告知相关群成员。
 - **数据流向与模型调用**：插件本身不会主动向第三方上传缓存数据库；但当 LLM 调用 `search_group_history` 工具后，命中的聊天文本、发言人昵称/群名片及 QQ 号会作为工具结果返回给 AstrBot，并随对话上下文发送给所配置的模型服务商（若使用云端模型）。
 - **数据保留与清理**：`retention_days` 默认值为 `90`，仅作为机器人管理员手动执行 `/群记录 清理` 时的默认保留天数；**当前版本不会自动定时删除到期记录**。停用或卸载插件后可直接删除数据目录中的 `history.db`。
 

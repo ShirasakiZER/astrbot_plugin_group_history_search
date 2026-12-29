@@ -9,7 +9,7 @@ import time
 from .config import PluginConfig
 from .fetcher import GroupDisabledError, OneBotFetcher, OneBotNotReadyError, format_exception
 from .log import get_logger
-from .models import SyncJob
+from .models import JOB_PRIORITY_LOW, SyncJob
 from .store import HistoryStore
 
 logger = get_logger(__name__)
@@ -23,14 +23,18 @@ class SyncWorker:
         store: HistoryStore,
         fetcher: OneBotFetcher,
         config: PluginConfig,
+        *,
+        periodic_startup_delay: float = 15.0,
     ) -> None:
         self.store = store
         self.fetcher = fetcher
         self.config = config
+        self.periodic_startup_delay = max(0.0, float(periodic_startup_delay))
 
         self._wakeup = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
+        self._periodic_task: asyncio.Task[None] | None = None
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._busy_groups: set[str] = set()
         self._group_locks: dict[str, asyncio.Lock] = {}
@@ -40,6 +44,8 @@ class SyncWorker:
         self._retry_after: float = 0.0
         # In-memory cursor fallback for backends lacking native message_seq (never persisted to SQLite).
         self._ephemeral_cursors: dict[int, int] = {}
+        # Tracks groups already evaluated for one-shot cold-start warmup in this process.
+        self._warmup_checked: set[str] = set()
 
     def _get_group_lock(self, group_id: str) -> asyncio.Lock:
         lock = self._group_locks.get(group_id)
@@ -49,17 +55,35 @@ class SyncWorker:
         return lock
 
     def start(self) -> None:
-        """Start the background dispatcher loop if not already running."""
-        if self._loop_task is not None and not self._loop_task.done():
-            return
+        """Start the background dispatcher and optional periodic catch-up loop."""
         self._stop_event.clear()
-        self._loop_task = asyncio.create_task(self._dispatch_loop(), name="group_history_worker")
-        self._wakeup.set()
+        if self._loop_task is None or self._loop_task.done():
+            self._loop_task = asyncio.create_task(
+                self._dispatch_loop(), name="group_history_worker"
+            )
+            self._wakeup.set()
+
+        need_periodic = self.config.auto_sync_interval_hours > 0 or (
+            self.config.auto_warmup_days > 0
+            and self.config.group_filter_mode == "whitelist"
+            and bool(self.config.enabled_groups)
+        )
+        if need_periodic and (self._periodic_task is None or self._periodic_task.done()):
+            self._periodic_task = asyncio.create_task(
+                self._periodic_loop(),
+                name="group_history_periodic",
+            )
 
     async def stop(self) -> None:
-        """Gracefully stop the dispatcher and any in-flight job tasks."""
+        """Gracefully stop the dispatcher, periodic loop, and any in-flight job tasks."""
         self._stop_event.set()
         self._wakeup.set()
+        if self._periodic_task is not None:
+            self._periodic_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._periodic_task
+            self._periodic_task = None
+
         if self._loop_task is not None:
             self._loop_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -71,6 +95,128 @@ class SyncWorker:
                 task.cancel()
             await asyncio.gather(*self._active_tasks, return_exceptions=True)
             self._active_tasks.clear()
+
+    def schedule_warmup_if_needed(
+        self,
+        group_id: str | int,
+        *,
+        now_ts: int | None = None,
+    ) -> SyncJob | None:
+        """Enqueue a low-priority cold-start warmup job when an enabled active group has no coverage."""
+        if self.config.auto_warmup_days <= 0:
+            return None
+        gid = str(group_id).strip()
+        if not gid or gid in self._warmup_checked or not self.config.is_group_enabled(gid):
+            return None
+
+        self._warmup_checked.add(gid)
+        if self.store.get_latest_coverage_end(gid) is not None:
+            return None
+
+        now_val = int(now_ts if now_ts is not None else time.time())
+        want_from = max(0, now_val - self.config.auto_warmup_days * 86400)
+        job, created = self.store.enqueue_job(
+            gid,
+            want_from,
+            now_val,
+            now_ts=now_val,
+            priority=JOB_PRIORITY_LOW,
+        )
+        if created:
+            self.notify()
+            logger.info(
+                "GroupHistory[warmup]: group=%s job=%d days=%d window=(%d,%d)",
+                gid,
+                job.id,
+                self.config.auto_warmup_days,
+                want_from,
+                now_val,
+            )
+        return job
+
+    def run_periodic_catchup_once(self, *, now_ts: int | None = None) -> int:
+        """Enqueue low-priority warmup or incremental catch-up jobs for known enabled groups."""
+        if self.config.auto_sync_interval_hours <= 0 and self.config.auto_warmup_days <= 0:
+            return 0
+
+        now_val = int(now_ts if now_ts is not None else time.time())
+        candidates: set[str] = set(self.store.list_known_groups())
+        # Only proactively scan explicitly listed whitelist groups; never blind-scan unknown groups.
+        if self.config.group_filter_mode == "whitelist" and self.config.enabled_groups:
+            candidates.update(self.config.enabled_groups)
+
+        enqueued = 0
+        for gid in sorted(candidates):
+            if not self.config.is_group_enabled(gid):
+                continue
+
+            latest_end = self.store.get_latest_coverage_end(gid)
+            if latest_end is None:
+                if self.config.auto_warmup_days <= 0:
+                    continue
+                self._warmup_checked.add(gid)
+                want_from = max(0, now_val - self.config.auto_warmup_days * 86400)
+                _, created = self.store.enqueue_job(
+                    gid,
+                    want_from,
+                    now_val,
+                    now_ts=now_val,
+                    priority=JOB_PRIORITY_LOW,
+                )
+                if created:
+                    enqueued += 1
+                continue
+
+            if self.config.auto_sync_interval_hours <= 0:
+                continue
+
+            # Skip negligible trailing gaps (< 60s) to avoid unnecessary OneBot polling.
+            if now_val - latest_end < 60:
+                continue
+
+            max_lookback = max(self.config.auto_warmup_days, 7) * 86400
+            want_from = max(latest_end + 1, now_val - max_lookback)
+            if want_from > now_val:
+                continue
+
+            _, created = self.store.enqueue_job(
+                gid,
+                want_from,
+                now_val,
+                now_ts=now_val,
+                priority=JOB_PRIORITY_LOW,
+            )
+            if created:
+                enqueued += 1
+
+        if enqueued > 0:
+            self.notify()
+            logger.info("GroupHistory[periodic]: enqueued %d catch-up/warmup job(s)", enqueued)
+        return enqueued
+
+    async def _periodic_loop(self) -> None:
+        if self.periodic_startup_delay > 0:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.periodic_startup_delay)
+            if self._stop_event.is_set():
+                return
+
+        while not self._stop_event.is_set():
+            try:
+                self.run_periodic_catchup_once()
+            except Exception as exc:
+                logger.warning(
+                    "GroupHistory[periodic]: catch-up check failed: %s",
+                    format_exception(exc),
+                )
+
+            if self.config.auto_sync_interval_hours <= 0:
+                # One-shot startup warmup for explicit whitelist completed; no recurring loop needed.
+                return
+
+            sleep_sec = max(60.0, self.config.auto_sync_interval_hours * 3600.0)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_sec)
 
     def notify(self) -> None:
         """Wake the dispatcher loop when new jobs are enqueued."""

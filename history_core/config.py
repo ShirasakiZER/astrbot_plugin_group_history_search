@@ -137,6 +137,8 @@ class PluginConfig:
     query_wait_seconds: float = 3.0
     on_query_sync: bool = True
     live_capture: bool = True
+    auto_warmup_days: int = 3
+    auto_sync_interval_hours: float = 6.0
     store_raw_json: bool = False
     timezone: str = "Asia/Shanghai"
     max_concurrent_groups: int = 2
@@ -183,6 +185,8 @@ class PluginConfig:
 
         # Inclusive-anchor OneBot pagination requires page_size >= 2 to advance backward.
         self.page_size = max(2, min(200, int(self.page_size)))
+        self.auto_warmup_days = max(0, min(30, int(self.auto_warmup_days)))
+        self.auto_sync_interval_hours = max(0.0, min(168.0, float(self.auto_sync_interval_hours)))
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> PluginConfig:
@@ -219,6 +223,10 @@ class PluginConfig:
             ),
             on_query_sync=_as_bool(raw.get("on_query_sync"), True),
             live_capture=_as_bool(raw.get("live_capture"), True),
+            auto_warmup_days=_as_int(raw.get("auto_warmup_days"), 3, minimum=0, maximum=30),
+            auto_sync_interval_hours=_as_float(
+                raw.get("auto_sync_interval_hours"), 6.0, minimum=0.0, maximum=168.0
+            ),
             store_raw_json=_as_bool(raw.get("store_raw_json"), False),
             timezone=tz,
             max_concurrent_groups=_as_int(
